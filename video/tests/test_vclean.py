@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vclean.align import Aligner  # noqa: E402
 from vclean.detect import detect_overlays  # noqa: E402
+from vclean.framedetect import detect_with_frame_detector  # noqa: E402
 from vclean.mask import clean_mask, fill_holes, temporal_smooth  # noqa: E402
 from vclean.propainter import ProPainterNotFound, from_process, process_size, to_process  # noqa: E402
 from vclean.restore import Confidence, restore  # noqa: E402
@@ -130,6 +131,43 @@ def test_detects_screen_fixed_box(scene):
     # the mask is dilated on purpose; nothing beyond that margin may be flagged
     near = cv2.dilate(box.astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
     assert not (found[0] & ~near).any(), "false detections away from the box"
+
+
+MAGENTA = np.array([255, 0, 255])
+
+
+def _colour_detector(frame):
+    """Stand-in for the images team's detector: marks magenta pixels."""
+    return np.abs(frame.astype(int) - MAGENTA).max(-1) < 30
+
+
+def test_frame_detector_keeps_overlay_drops_scene_content():
+    rng = np.random.default_rng(0)
+    world = cv2.resize(rng.integers(0, 255, (60, 120, 3), np.uint8), (W + T * STEP, H),
+                       interpolation=cv2.INTER_CUBIC)
+    world[10:28, 100:124] = MAGENTA  # a "sign" in the scene: moves with the camera, must be kept
+    frames = np.stack([world[:, t * STEP:t * STEP + W] for t in range(T)])
+    frames[:, BOX[0], BOX[1]] = MAGENTA  # the overlay: glued to the screen
+    masks, info = detect_with_frame_detector(frames, _colour_detector, every=3)
+    assert info["camera_moves"] and info["rejected_scene_regions"] > 0
+    assert masks[:, BOX[0], BOX[1]].mean() > 0.98
+    sign = np.abs(frames.astype(int) - MAGENTA).max(-1) < 30
+    sign[:, BOX[0], BOX[1]] = False
+    assert masks[sign].mean() < 0.05, "scene content was detected as overlay"
+
+
+def test_frame_detector_covers_frames_the_detector_missed():
+    still = np.repeat(np.random.default_rng(0).integers(0, 255, (1, H, W, 3), np.uint8), T, axis=0)
+    still[:, BOX[0], BOX[1]] = MAGENTA
+    calls = []
+
+    def flaky(frame):  # misses the overlay on every other call
+        calls.append(1)
+        return _colour_detector(frame) if len(calls) % 2 else np.zeros(frame.shape[:2], bool)
+
+    masks, info = detect_with_frame_detector(still, flaky, every=2)
+    assert not info["camera_moves"]  # static camera: no veto, nothing to compare
+    assert masks[:, BOX[0], BOX[1]].all()
 
 
 def test_fill_holes_and_clean_mask():

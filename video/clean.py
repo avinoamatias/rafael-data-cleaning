@@ -27,6 +27,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vclean.detect import detect_overlays  # noqa: E402
+from vclean.framedetect import detect_with_frame_detector, load_detector  # noqa: E402
 from vclean.mask import dilate_masks  # noqa: E402
 from vclean.propainter import ProPainterNotFound, ProPainterOptions, find_propainter  # noqa: E402
 from vclean.restore import FILLS, restore, visualise_confidence  # noqa: E402
@@ -41,6 +42,9 @@ def main(argv: list[str] | None = None) -> int:
                                   "Omit to detect automatically")
     p.add_argument("--mask-dilate", type=int, default=2,
                    help="grow given masks by N px to cover compression halos (default 2)")
+    p.add_argument("--detector", help="single-image overlay detector to run per frame, as module:function "
+                                      "or path/file.py:function (frame BGR uint8 -> HxW mask)")
+    p.add_argument("--detector-every", type=int, default=5, help="run --detector on every N-th frame (default 5)")
     p.add_argument("--detect-window", type=int, default=None,
                    help="detect per block of N frames (overlays that move now and then). Default: whole clip")
     p.add_argument("--method", choices=["temporal", "spatial"], default="temporal",
@@ -88,11 +92,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         masks, infos = detect_overlays(frames, window=args.detect_window)
         moving = sum(i["camera_moves"] for i in infos)
-        print(f"detected overlay: {masks.mean() * 100:.2f}% of pixels "
+        print(f"motion-based detection: {masks.mean() * 100:.2f}% of pixels "
               f"({moving}/{len(infos)} windows had camera motion)")
-        if moving == 0:
-            print("warning: no camera motion found, so automatic detection has no evidence. "
-                  "Pass --mask.", file=sys.stderr)
+        if args.detector:
+            found, info = detect_with_frame_detector(frames, load_detector(args.detector), every=args.detector_every)
+            print(f"--detector on {len(info['sampled_frames'])} frames: {found.mean() * 100:.2f}% of pixels, "
+                  f"{info['rejected_scene_regions']} regions dropped as part of the scene")
+            masks |= found
+        elif moving == 0:
+            print("warning: no camera motion found, so motion-based detection has no evidence. "
+                  "Pass --mask or --detector.", file=sys.stderr)
 
     propainter = ProPainterOptions(directory=args.propainter_dir, python=args.propainter_python,
                                    fp16=not args.propainter_fp32, max_pixels=args.propainter_max_pixels,

@@ -1,0 +1,113 @@
+"""Turning a single-image overlay detector into video masks.
+
+The detector itself (text / logo / box finder on one image) belongs to the images
+team; this module only makes its answers fit for video:
+
+  1. it runs the detector on every `every`-th frame (detectors are slow) and gives
+     each frame the union of the detections just before and after it - a mask a bit
+     too big costs a few re-filled pixels, a mask too small leaves dirt behind;
+  2. what is detected in most sampled frames (a logo) is added to every frame, so a
+     frame where the detector missed it is still covered;
+  3. it drops detections that move with the scene. One image cannot tell a caption
+     burned into the video from a road sign that belongs to the scene - and the
+     sign must be kept. With camera motion the video can: overlays stay put on the
+     screen, scene content moves with the world (detect.motion_overlay_score).
+
+Interface expected from the detector: a callable taking one frame (H,W,3 uint8,
+BGR) and returning an (H,W) mask: bool, uint8 0/255, or float scores in [0,1]
+(>= 0.5 = overlay).
+The CLI loads it by name: --detector package.module:function.
+"""
+from __future__ import annotations
+
+import importlib
+import sys
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+
+from .align import Aligner
+from .detect import motion_overlay_score
+from .mask import clean_mask
+
+FrameDetector = Callable[[np.ndarray], np.ndarray]
+
+
+def load_detector(spec: str) -> FrameDetector:
+    """'package.module:function' (or 'path/to/file.py:function') -> the callable."""
+    module_name, _, func_name = spec.partition(":")
+    if not func_name:
+        raise ValueError(f"--detector needs module:function, got {spec!r}")
+    if module_name.endswith(".py"):
+        path = Path(module_name).resolve()
+        sys.path.insert(0, str(path.parent))
+        module_name = path.stem
+    module = importlib.import_module(module_name)
+    return getattr(module, func_name)
+
+
+def detect_with_frame_detector(frames: np.ndarray, detector: FrameDetector, every: int = 5,
+                               persist_frac: float = 0.6, scene_veto: float = -0.2,
+                               aligner: Aligner | None = None, dilate_px: int = 4,
+                               ) -> tuple[np.ndarray, dict]:
+    """Masks (T,H,W) for every frame from a per-image detector, plus an info dict.
+
+    persist_frac  pixels detected in at least this fraction of sampled frames are
+                  marked in all frames (static overlays the detector sometimes misses)
+    scene_veto    a detected region whose motion score is below this moves with the
+                  scene (scene text, a real sign): dropped. Only used when the camera moves.
+    """
+    t_count = len(frames)
+    sampled = list(range(0, t_count, max(every, 1)))
+    if sampled[-1] != t_count - 1:
+        sampled.append(t_count - 1)
+    raw = np.stack([_as_mask(detector(frames[t]), frames.shape[1:3]) for t in sampled])
+    info: dict = {"sampled_frames": sampled}
+
+    # 3. scene veto, per region of each sampled detection
+    score, pairs = motion_overlay_score(frames, aligner=aligner)
+    info["camera_moves"] = pairs > 0
+    info["motion_score"] = score
+    rejected = 0
+    if pairs:
+        for k in range(len(sampled)):
+            n, labels = cv2.connectedComponents(raw[k].astype(np.uint8))
+            for lab in range(1, n):
+                region = labels == lab
+                if float(score[region].mean()) < scene_veto:
+                    raw[k][region] = False
+                    rejected += 1
+    info["rejected_scene_regions"] = rejected
+
+    # 2. persistent overlays go into every frame
+    persistent = raw.mean(0) >= persist_frac
+    # 1. every frame: union of the sampled detections around it (a sampled frame also takes
+    #    its neighbours', so one missed detection does not leave a frame uncovered)
+    masks = np.zeros(frames.shape[:3], bool)
+    last = len(sampled) - 1
+    for k, t in enumerate(sampled):
+        prev_, next_ = raw[max(k - 1, 0)], raw[min(k + 1, last)]
+        masks[t] = raw[k] | prev_ | next_
+        if k < last:
+            masks[t + 1:sampled[k + 1]] = raw[k] | next_
+    masks |= persistent
+    masks = np.stack([clean_mask(m, dilate_px=dilate_px) for m in masks])
+    info["persistent_px"] = int(persistent.sum())
+    return masks, info
+
+
+def _as_mask(result: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    result = np.asarray(result)
+    if result.ndim == 3:
+        result = result.max(-1)
+    if result.dtype == bool:
+        mask = result
+    elif result.dtype == np.uint8:
+        mask = result > 127  # 0/255 mask image
+    else:
+        mask = result >= 0.5  # scores in [0, 1]
+    if mask.shape != shape:
+        mask = cv2.resize(mask.astype(np.uint8), (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+    return mask

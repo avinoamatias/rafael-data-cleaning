@@ -40,6 +40,7 @@ Cascade – each stage only handles what the previous one left behind:
 | `videoio.py` | video file / frame folder ↔ frame array; masks (PNG folder, single PNG, mask video) |
 | `align.py` | camera motion between any two frames: consecutive steps estimated once in parallel (ORB / optical flow, robust ECC refinement), far pairs composed; scene cuts split the clip |
 | `detect.py` | frames → overlay score (screen-fixed vs world-fixed motion test) → mask |
+| `framedetect.py` | plugs in the images team's single-image detector (`--detector module:function`): runs it every N frames, fills the frames between, drops detections that move with the scene |
 | `mask.py` | score → clean, dilated, temporally stable binary mask |
 | `restore.py` | frames + mask → clean frames + confidence map (copy from frames, alpha inversion, then fill the rest) |
 | `alpha.py` | semi-transparent overlay: fits opacity + colour per pixel from the copied background, computes the background back from each frame's own pixels |
