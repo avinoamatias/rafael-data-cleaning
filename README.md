@@ -41,7 +41,7 @@ Cascade – each stage only handles what the previous one left behind:
 | `stream.py` | long videos in chunks that fit `--memory-gb` (default 4), overlapping by `--window` frames: a chunk's edge frames are only copied from, so copying matches a single pass |
 | `align.py` | camera motion between any two frames: consecutive steps estimated once in parallel (ORB / optical flow, robust ECC refinement), far pairs composed; scene cuts split the clip |
 | `detect.py` | frames → overlay score (screen-fixed vs world-fixed motion test) → mask |
-| `framedetect.py` | plugs in the images team's single-image detector (`--detector module:function`): runs it every N frames, fills the frames between, drops detections that move with the scene |
+| `framedetect.py` | plugs in the images team's single-image detector (`--detector module:function`): runs it every N frames, fills the frames between, drops detections that move with the scene; probabilities are cut at the detector's own `threshold` (or `--detector-threshold`) |
 | `mask.py` | score → clean, dilated, temporally stable binary mask |
 | `restore.py` | frames + mask → clean frames + confidence map (copy from frames, alpha inversion, then fill the rest) |
 | `alpha.py` | semi-transparent overlay: fits opacity + colour per pixel from the copied background, computes the background back from each frame's own pixels |

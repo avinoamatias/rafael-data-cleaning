@@ -193,6 +193,25 @@ def test_frame_detector_covers_frames_the_detector_missed():
     assert masks[:, BOX[0], BOX[1]].all()
 
 
+def test_frame_detector_cuts_scores_at_the_detectors_own_threshold():
+    still = np.repeat(np.random.default_rng(0).integers(0, 255, (1, H, W, 3), np.uint8), T, axis=0)
+
+    class Scores:  # like a network: probabilities, and the threshold tuned on validation
+        threshold = 0.35
+
+        def __call__(self, frame):
+            p = np.full(frame.shape[:2], 0.1, np.float32)
+            p[BOX[0], BOX[1]] = 0.4  # above its own threshold, below 0.5
+            return p
+
+    masks, info = detect_with_frame_detector(still, Scores(), every=2)
+    assert info["threshold"] == 0.35 and masks[:, BOX[0], BOX[1]].all()
+    masks, info = detect_with_frame_detector(still, Scores(), every=2, threshold=0.5)  # --detector-threshold
+    assert not masks.any()
+    masks, info = detect_with_frame_detector(still, lambda f: Scores()(f), every=2)  # no attribute: 0.5
+    assert info["threshold"] == 0.5 and not masks.any()
+
+
 class _OpenCVInpainter:
     """Stand-in for the images team's single-image fixer, same interface. It also scribbles
     outside the hole, which the cascade must drop."""

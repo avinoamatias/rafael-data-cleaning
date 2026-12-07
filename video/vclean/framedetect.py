@@ -14,8 +14,10 @@ team; this module only makes its answers fit for video:
      screen, scene content moves with the world (detect.motion_overlay_score).
 
 Interface expected from the detector: a callable taking one frame (H,W,3 uint8,
-BGR) and returning an (H,W) mask: bool, uint8 0/255, or float scores in [0,1]
-(>= 0.5 = overlay).
+BGR) and returning an (H,W) mask: bool, uint8 0/255, or float scores in [0,1].
+Scores are cut at the detector's own threshold, so it gives the same mask here as on
+images: a `threshold` attribute of the callable (the images team's predict.py uses the
+one tuned on validation and saved in the checkpoint), or --detector-threshold; else 0.5.
 The CLI loads it by name: --detector package.module:function.
 """
 from __future__ import annotations
@@ -56,20 +58,23 @@ def load_attribute(spec: str, option: str):
 def detect_with_frame_detector(frames: np.ndarray, detector: FrameDetector, every: int = 5,
                                persist_frac: float = 0.6, scene_veto: float = -0.2,
                                aligner: Aligner | None = None, dilate_px: int = 4,
-                               ) -> tuple[np.ndarray, dict]:
+                               threshold: float | None = None) -> tuple[np.ndarray, dict]:
     """Masks (T,H,W) for every frame from a per-image detector, plus an info dict.
 
     persist_frac  pixels detected in at least this fraction of sampled frames are
                   marked in all frames (static overlays the detector sometimes misses)
     scene_veto    a detected region whose motion score is below this moves with the
                   scene (scene text, a real sign): dropped. Only used when the camera moves.
+    threshold     where float scores become overlay; None: the detector's `threshold`
+                  attribute if it has one, else 0.5
     """
     t_count = len(frames)
     sampled = list(range(0, t_count, max(every, 1)))
     if sampled[-1] != t_count - 1:
         sampled.append(t_count - 1)
-    raw = np.stack([_as_mask(detector(frames[t]), frames.shape[1:3]) for t in sampled])
-    info: dict = {"sampled_frames": sampled}
+    threshold = detector_threshold(detector) if threshold is None else float(threshold)
+    raw = np.stack([_as_mask(detector(frames[t]), frames.shape[1:3], threshold) for t in sampled])
+    info: dict = {"sampled_frames": sampled, "threshold": threshold}
 
     # 3. scene veto, per region of each sampled detection
     score, pairs = motion_overlay_score(frames, aligner=aligner)
@@ -103,7 +108,13 @@ def detect_with_frame_detector(frames: np.ndarray, detector: FrameDetector, ever
     return masks, info
 
 
-def _as_mask(result: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+def detector_threshold(detector: FrameDetector) -> float:
+    """The detector's own score threshold (its `threshold` attribute), else 0.5."""
+    value = getattr(detector, "threshold", None)
+    return 0.5 if value is None else float(value)
+
+
+def _as_mask(result: np.ndarray, shape: tuple[int, int], threshold: float = 0.5) -> np.ndarray:
     result = np.asarray(result)
     if result.ndim == 3:
         result = result.max(-1)
@@ -112,7 +123,7 @@ def _as_mask(result: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     elif result.dtype == np.uint8:
         mask = result > 127  # 0/255 mask image
     else:
-        mask = result >= 0.5  # scores in [0, 1]
+        mask = result >= threshold  # scores in [0, 1]
     if mask.shape != shape:
         mask = cv2.resize(mask.astype(np.uint8), (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST) > 0
     return mask

@@ -53,6 +53,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--detector", help="single-image overlay detector to run per frame, as module:function "
                                       "or path/file.py:function (frame BGR uint8 -> HxW mask)")
     p.add_argument("--detector-every", type=int, default=5, help="run --detector on every N-th frame (default 5)")
+    p.add_argument("--detector-threshold", type=float, default=None,
+                   help="score from which --detector's float output is overlay (default: the detector's "
+                        "own `threshold` attribute, as tuned by its team; else 0.5)")
     p.add_argument("--detect-window", type=int, default=None,
                    help="detect per block of N frames (overlays that move now and then). Default: whole clip")
     p.add_argument("--method", choices=["temporal", "spatial"], default="temporal",
@@ -204,8 +207,10 @@ def _detect(frames: np.ndarray, args: argparse.Namespace, detector, where: str, 
     print(f"{where}motion-based detection: {masks.mean() * 100:.2f}% of pixels "
           f"({moving}/{len(infos)} windows had camera motion)")
     if detector is not None:
-        found, info = detect_with_frame_detector(frames, detector, every=args.detector_every)
-        print(f"{where}--detector on {len(info['sampled_frames'])} frames: {found.mean() * 100:.2f}% of pixels, "
+        found, info = detect_with_frame_detector(frames, detector, every=args.detector_every,
+                                                 threshold=args.detector_threshold)
+        print(f"{where}--detector on {len(info['sampled_frames'])} frames (threshold {info['threshold']:.2f}): "
+              f"{found.mean() * 100:.2f}% of pixels, "
               f"{info['rejected_scene_regions']} regions dropped as part of the scene")
         masks |= found
     return masks
