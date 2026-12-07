@@ -12,6 +12,9 @@
 #   fixer          the same, then the images team's fixer for the rest (--inpainter)
 #   fixer_only     the fixer alone on every frame (--method spatial), as a baseline
 #   fixer_noalpha  watermark only: copy, then the fixer (it computes the watermark back itself)
+# Controls, watermark only, not run unless named in VERSIONS:
+#   telea_noalpha  copy, then OpenCV: what fixer_noalpha gains from the fixer and what from --no-alpha
+#   fixer_inpaint  as fixer, but the watermark goes to the fixer as text: its LaMa without its unblend
 #
 # Writes outputs/fixer/<version>/<category>/<camera>/{cleaned.mp4,conf.npy,log.txt}, a line per
 # run in outputs/fixer/summary.tsv, and the evaluator's report to outputs/fixer/eval/report.md.
@@ -24,6 +27,7 @@ VERSIONS=${VERSIONS:-"telea fixer fixer_only fixer_noalpha"}
 CATEGORIES=${CATEGORIES:-"text big watermark"}
 CAMERAS=${CAMERAS:-"static moving"}
 export MASK_REPAIR_BACKEND=${MASK_REPAIR_BACKEND:-lama}
+export PYTHONDONTWRITEBYTECODE=1  # write nothing into the dirtying team's repo
 declare -A CLASS=([big]=Opaque [text]=Text [watermark]=Watermark)
 
 mkdir -p "$OUT"
@@ -32,7 +36,7 @@ mkdir -p "$OUT"
 for version in $VERSIONS; do
   for cam in $CAMERAS; do
     for cat in $CATEGORIES; do
-      [ "$version" = fixer_noalpha ] && [ "$cat" != watermark ] && continue
+      case $version in fixer_noalpha|telea_noalpha|fixer_inpaint) [ "$cat" != watermark ] && continue ;; esac
       src=$DIRTY/videos/$cat/$cam
       dst=$OUT/$version/$cat/$cam
       [ -f "$dst/cleaned.mp4" ] && { echo "skip $version $cat/$cam (done)"; continue; }
@@ -44,6 +48,8 @@ for version in $VERSIONS; do
         fixer)         args+=(--inpainter "vclean.mask_repair_fill:${CLASS[$cat]}") ;;
         fixer_only)    args+=(--method spatial --inpainter "vclean.mask_repair_fill:${CLASS[$cat]}") ;;
         fixer_noalpha) args+=(--no-alpha --inpainter "vclean.mask_repair_fill:${CLASS[$cat]}") ;;
+        telea_noalpha) args+=(--no-alpha) ;;
+        fixer_inpaint) args+=(--inpainter vclean.mask_repair_fill:Text) ;;
         *) echo "unknown version $version" >&2; exit 2 ;;
       esac
       echo "== $version $cat/$cam"
