@@ -90,3 +90,4 @@ Out of memory → lower `--propainter-max-pixels` or `--propainter-chunk`, or pa
 `video/scripts/t4_propainter.sh` runs the moving-camera test videos this way on a GPU (`CAMERAS="static moving"`
 for all six), records time and peak GPU memory, and scores the output with the dirtying team's
 `evaluate_video.py` (header of the script). On a GPU with 8 GB or less: `EXTRA="--propainter-chunk 50"`.
+On Google Colab: `video/notebooks/propainter_colab.ipynb` (T4 runtime, Run all).
