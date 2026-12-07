@@ -125,6 +125,7 @@
 - אופציות: `BASELINE=1` מוסיף את ProPainter לבד (`--method spatial`) להשוואה. `EXTRA="--propainter-chunk 50"` ל-GPU עם 8GB או פחות, או אם נגמר הזיכרון. `FILL=telea` מריץ בלי GPU, לבדיקת הסקריפט עצמו.
 - נבדק כאן עם `FILL=telea CATEGORIES=big`: כל השלבים עוברים, והציון זהה לטבלה (בלוק נע 89.7).
 - **ב-Colab** (המשתמש בחר, 8/12 בלילה): `video/notebooks/propainter_colab.ipynb`. פותחים ב-Colab עם T4 ומריצים הכול. dirty-images פרטי, ולכן לא משכפלים אותו שם: מעלים `dirty_images_moving.zip` (שלושת הסרטונים במצלמה נעה, `evaluate_video.py` ו-`evaluation/`, נארז ב-`git archive` מ-`7b17e9f`). המחברת מריצה את הסקריפט עם `BASELINE=1`, מורידה את התוצאות כ-zip, ובסוף יש תא אופציונלי לסרטון של המשתמש. עוד לא הורצה ב-Colab.
+- **ProPainter נבדק כאן על CPU** (8/12 בלילה, commit `3267825` שלהם, torch 2.15, numpy 2.5): 30 פריימים של בלוק / מצלמה נעה, `--fill propainter`. עובד מקצה לקצה: המשקלות יורדים לבד, והבלוק מתמלא במדף ובבקבוקים. 240 שניות על CPU (ProPainter 238). זו בדיקת תאימות בלבד, בלי ציון.
 - מה המשתמש מחזיר: `outputs/t4/summary.txt` ו-`outputs/t4/eval/report.md`. הם קטנים, ומהם מעדכנים את טבלת הציונים.
 - גמור כש: יש זמנים, שיא זיכרון וציונים לסרטונים במצלמה נעה, בלי קריסות זיכרון.
 
