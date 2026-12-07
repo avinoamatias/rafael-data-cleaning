@@ -409,6 +409,25 @@ def test_cli_inpainter_on_a_static_camera(tmp_path):
                        "--fill", "propainter"]) == 2
 
 
+def test_app_cleans_with_a_painted_mask(tmp_path, scene):
+    import app  # the demo UI; its processing needs no gradio
+
+    _, dirty, masks = scene
+    write_video(tmp_path / "dirty.mp4", dirty, 25)
+    painted = np.zeros((H, W, 4), np.uint8)  # an editor layer: RGBA strokes
+    painted[masks[0]] = (255, 0, 255, 255)
+    mask = app.painted_mask({"background": dirty[0], "layers": [painted]})
+    assert (mask == masks[0]).all() and app.painted_mask({"layers": []}) is None
+    out, grid, vis, text = app.clean_video(str(tmp_path / "dirty.mp4"), mask, workdir=tmp_path / "w")
+    cleaned = read_video(out)[0]
+    assert cleaned.shape == dirty.shape and read_video(vis)[0].shape == dirty.shape
+    from make_demo import HEADER
+    assert read_video(grid)[0].shape == (T, 2 * (H + HEADER), 2 * W, 3), "2x2: dirty, cleaned, sources, OpenCV"
+    assert "copied from other frames" in text
+    err = np.abs(cleaned.astype(int) - dirty.astype(int))[masks].mean()
+    assert err > 20, "the black box was replaced"
+
+
 def test_cli_rejects_mask_count_mismatch(tmp_path, scene):
     _, dirty, masks = scene
     src, _ = _as_folders(tmp_path, dirty, masks)

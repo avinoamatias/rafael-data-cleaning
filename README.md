@@ -47,6 +47,7 @@ Cascade – each stage only handles what the previous one left behind:
 | `alpha.py` | semi-transparent overlay: fits opacity + colour per pixel from the copied background, computes the background back from each frame's own pixels |
 | `propainter.py` | runs an external ProPainter clone on what copying left (pads/downscales, chunks long clips) |
 | `../clean.py` | CLI: `python video/clean.py dirty.mp4 --mask masks/ -o clean.mp4 --save-confidence conf.mp4` |
+| `../app.py` | demo UI (Gradio): upload, mask as PNG / painted / detected, before/after and confidence map |
 
 Tests: `python -m pytest video/tests` (tiny in-memory arrays, no data files).
 
