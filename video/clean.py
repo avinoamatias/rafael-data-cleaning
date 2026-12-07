@@ -11,8 +11,8 @@ Examples
   # fill what no frame revealed with ProPainter (GPU; needs PROPAINTER_DIR, see vclean/propainter.py)
   python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --fill propainter
 
-  # ... or with a single-image model, e.g. the images team's LaMa (see vclean/inpainter.py)
-  python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --inpainter ../mask_repair/repair_pipeline.py:LamaBackend
+  # ... or with a single-image model, e.g. the images team's fixer (see vclean/inpainter.py)
+  python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --inpainter path/to/fixer.py:fill
 
 Outputs: the cleaned video, and optionally the mask used and a confidence map
 (orange = computed back exactly, green = copied from other frames, red = invented by the fill stage).
@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
                         "or propainter (GPU). Default telea")
     p.add_argument("--inpainter", help="fill with a single-image model instead of --fill: module:name or "
                                        "path/file.py:name, (frame BGR uint8, mask 0/255) -> frame; a class is "
-                                       "instantiated, e.g. repair_pipeline.py:LamaBackend")
+                                       "instantiated without arguments")
     pp = p.add_argument_group("ProPainter (--fill propainter)")
     pp.add_argument("--propainter-dir", help="clone of github.com/sczhou/ProPainter (default: $PROPAINTER_DIR)")
     pp.add_argument("--propainter-python", help="python with ProPainter's requirements (default: $PROPAINTER_PYTHON or this one)")

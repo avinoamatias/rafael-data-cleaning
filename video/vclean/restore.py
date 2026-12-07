@@ -10,7 +10,7 @@ train models:
                     pixels (alpha.py) - exact, and it sees moving things too.
   3. fill           invent what no frame ever revealed: OpenCV inpainting (fast,
                     blurry on big holes), ProPainter (GPU, video-aware; propainter.py)
-                    or a single-image model such as LaMa (inpainter.py).
+                    or a single-image inpainting model (inpainter.py).
 
 Every output pixel is labelled in a confidence map (see Confidence).
 """

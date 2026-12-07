@@ -194,7 +194,7 @@ def test_frame_detector_covers_frames_the_detector_missed():
 
 
 class _OpenCVInpainter:
-    """Stand-in for the images team's LaMa backend, same interface. It also scribbles
+    """Stand-in for the images team's single-image fixer, same interface. It also scribbles
     outside the hole, which the cascade must drop."""
 
     def __init__(self):

@@ -1,6 +1,6 @@
 """Filling what no frame revealed with a single-image inpainting model.
 
-The model itself (e.g. LaMa in the images team's mask_repair module) is not ours;
+The model itself (the images team's single-image fixer) is not ours;
 this module only makes it fit the video cascade:
 
   1. it fills only the pixels still missing after copying from other frames and
@@ -15,10 +15,9 @@ this module only makes it fit the video cascade:
      the model runs again.
 
 Interface expected from the model: a callable taking (frame H,W,3 uint8 BGR, mask H,W
-uint8 0/255, 255 = fill) and returning the filled frame (H,W,3 uint8 BGR), like the
-backends in the images team's mask_repair/repair_pipeline.py.
+uint8 0/255, 255 = fill) and returning the filled frame (H,W,3 uint8 BGR).
 The CLI loads it by name: --inpainter package.module:name or path/file.py:name. A class
-is instantiated without arguments, so repair_pipeline.py:LamaBackend works as it is.
+is instantiated without arguments, and its instances are then called per frame.
 """
 from __future__ import annotations
 
