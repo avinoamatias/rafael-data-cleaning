@@ -9,7 +9,8 @@ train models:
                     copies and compute the background back from each frame's own
                     pixels (alpha.py) - exact, and it sees moving things too.
   3. fill           invent what no frame ever revealed: OpenCV inpainting (fast,
-                    blurry on big holes) or ProPainter (GPU, video-aware; propainter.py).
+                    blurry on big holes), ProPainter (GPU, video-aware; propainter.py)
+                    or a single-image model such as LaMa (inpainter.py).
 
 Every output pixel is labelled in a confidence map (see Confidence).
 """
@@ -24,6 +25,7 @@ import numpy as np
 
 from .align import Aligner, warp_to
 from .alpha import fit_alpha, invert_alpha
+from .inpainter import FrameInpainter, inpaint_frames
 from .propainter import ProPainterOptions, find_propainter, propainter_fill
 
 FILLS = ("telea", "ns", "propainter")
@@ -193,7 +195,8 @@ def inpaint_spatial(frames: np.ndarray, masks: np.ndarray, radius: int = 5,
 def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", window: int = 30,
             fill: str = "telea", propainter: ProPainterOptions | None = None, alpha: bool = True,
             targets: range | None = None, first_frame: int = 0,
-            aligner: Aligner | None = None) -> tuple[np.ndarray, np.ndarray, RestoreStats]:
+            aligner: Aligner | None = None, inpainter: FrameInpainter | None = None,
+            ) -> tuple[np.ndarray, np.ndarray, RestoreStats]:
     """Run the cascade.
 
     method: 'temporal' = copy from aligned frames, then `fill` the rest;
@@ -207,11 +210,15 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
     first_frame: number of frames[0] in the whole video (a chunk of it), for the notes.
     aligner: an Aligner(frames, masks) to use, e.g. one given the steps a chunk shares with the
             previous one (default: a new one).
+    inpainter: a single-image model (frame, mask) -> frame that fills instead of OpenCV
+            (inpainter.py). Not together with fill='propainter'. Marked HALLUCINATED too.
     Returns (restored frames, confidence map, stats of the target frames).
     """
     if fill not in FILLS:
         raise ValueError(f"unknown fill {fill!r}, expected one of {FILLS}")
     if fill == "propainter":
+        if inpainter is not None:
+            raise ValueError("fill='propainter' and an inpainter: choose one")
         propainter = propainter or ProPainterOptions()
         find_propainter(propainter.directory)  # fail before the slow part
     targets = range(len(frames)) if targets is None else targets
@@ -255,7 +262,13 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
     hole = remaining[sel]
     if hole.any():
         start = time.time()
-        if fill == "propainter":
+        stage = "inpainter" if inpainter is not None else fill
+        if inpainter is not None:
+            _, runs = inpaint_frames(out[sel], hole, inpainter, out=out[sel])
+            n = int(np.count_nonzero(hole.any(axis=(1, 2))))
+            stats.notes.append(f"inpainter: {runs} model runs for {n} frames with pixels left to fill "
+                               "(the others reuse a fill: same hole, same surroundings)")
+        elif fill == "propainter":
             # neighbouring frames help ProPainter; their overlay stays marked, so it is not copied in
             lo, hi = max(sel.start - propainter.context, 0), min(sel.stop + propainter.context, len(frames))
             done = propainter_fill(out[lo:hi], remaining[lo:hi], propainter)
@@ -264,7 +277,7 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
             inpaint_spatial(out[sel], hole, method=fill, out=out[sel])
         confidence[sel][hole] = Confidence.HALLUCINATED
         stats.hallucinated_px = int(hole.sum())
-        stats.seconds[fill] = time.time() - start
+        stats.seconds[stage] = time.time() - start
 
     return out, confidence, stats
 

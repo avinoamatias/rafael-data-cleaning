@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vclean.align import Aligner  # noqa: E402
 from vclean.detect import detect_overlays  # noqa: E402
 from vclean.framedetect import detect_with_frame_detector  # noqa: E402
+from vclean.inpainter import inpaint_frames, load_inpainter  # noqa: E402
 from vclean.mask import clean_mask, fill_holes, temporal_smooth  # noqa: E402
 from vclean.propainter import ProPainterNotFound, from_process, process_size, to_process  # noqa: E402
 from vclean.restore import Confidence, restore  # noqa: E402
@@ -192,6 +193,62 @@ def test_frame_detector_covers_frames_the_detector_missed():
     assert masks[:, BOX[0], BOX[1]].all()
 
 
+class _OpenCVInpainter:
+    """Stand-in for the images team's LaMa backend, same interface. It also scribbles
+    outside the hole, which the cascade must drop."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, frame, mask):
+        assert frame.dtype == np.uint8 and frame.shape[2] == 3 and frame.flags.c_contiguous
+        assert mask.dtype == np.uint8 and mask.shape == frame.shape[:2] and set(np.unique(mask)) <= {0, 255}
+        self.calls += 1
+        out = cv2.inpaint(frame, mask, 3, cv2.INPAINT_TELEA)
+        out[mask == 0] //= 2
+        return out
+
+
+def test_inpainter_fills_only_the_hole(scene):
+    clean, dirty, masks = scene
+    model = _OpenCVInpainter()
+    out, conf, stats = restore(dirty, masks, method="spatial", inpainter=model)
+    assert (out[~masks] == dirty[~masks]).all(), "pixels outside the mask must be untouched"
+    assert (conf[masks] == Confidence.HALLUCINATED).all() and stats.hallucinated_px == masks.sum()
+    assert model.calls == T  # the camera moves: every frame is filled on its own
+    err = np.abs(out.astype(int) - clean.astype(int))[masks].mean()
+    assert err < np.abs(dirty.astype(int) - clean.astype(int))[masks].mean() / 2
+    with pytest.raises(ValueError):
+        restore(dirty, masks, fill="propainter", inpainter=model)
+
+
+def test_inpainter_reuses_its_fill_while_the_view_does_not_change():
+    still = np.repeat(np.random.default_rng(0).integers(0, 255, (1, H, W, 3), np.uint8), T, axis=0)
+    noise = np.random.default_rng(1).integers(-3, 4, still.shape)  # compression noise
+    frames = np.clip(still.astype(int) + noise, 0, 255).astype(np.uint8)
+    frames[10:] = np.clip(frames[10:].astype(int) + 40, 0, 255)  # the light changes at frame 10
+    holes = np.zeros((T, H, W), bool)
+    holes[:, BOX[0], BOX[1]] = True
+    holes[5] = False  # nothing left to fill in this frame
+    model = _OpenCVInpainter()
+    out, runs = inpaint_frames(frames, holes, model)
+    assert runs == model.calls == 2, "one run per view: frames 0-9 and 10-15"
+    assert (out[1:10][holes[1:10]] == np.repeat(out[0][None], 9, 0)[holes[1:10]]).all(), "no flicker"
+    assert (out[~holes] == frames[~holes]).all() and (out[5] == frames[5]).all()
+    _, runs = inpaint_frames(frames, holes, _OpenCVInpainter(), reuse=False)
+    assert runs == T - 1
+
+
+def test_load_inpainter_instantiates_a_class(tmp_path):
+    (tmp_path / "fake_backend.py").write_text(
+        "import cv2\n"
+        "class Backend:\n"
+        "    def __call__(self, img, mask):\n"
+        "        return cv2.inpaint(img, mask, 3, cv2.INPAINT_TELEA)\n")
+    model = load_inpainter(f"{tmp_path / 'fake_backend.py'}:Backend")
+    assert type(model).__name__ == "Backend" and callable(model)
+
+
 def test_fill_holes_and_clean_mask():
     ring = np.zeros((30, 30), bool)
     ring[5:25, 5] = ring[5:25, 24] = ring[5, 5:25] = ring[24, 5:25] = True
@@ -327,6 +384,29 @@ def test_cli_in_chunks_detects_and_writes_every_output(tmp_path, scene):
     found = read_masks(o / "m", T, (H, W))
     assert np.load(o / "c.npy").shape == (T, H, W)
     assert (found & masks).sum() / masks.sum() > 0.9, "the box is detected in every chunk"
+
+
+def test_cli_inpainter_on_a_static_camera(tmp_path):
+    still = np.repeat(np.random.default_rng(0).integers(0, 255, (1, H, W, 3), np.uint8), T, axis=0)
+    masks = np.zeros((T, H, W), bool)
+    masks[:, BOX[0], BOX[1]] = True
+    dirty = still.copy()
+    dirty[masks] = 0
+    src, msk = _as_folders(tmp_path, dirty, masks)
+    (tmp_path / "cli_backend.py").write_text(
+        "import cv2\n"
+        "def fill(img, mask):\n"
+        "    return cv2.inpaint(img, mask, 3, cv2.INPAINT_TELEA)\n")
+    spec = f"{tmp_path / 'cli_backend.py'}:fill"
+    assert clean.main([str(src), "--mask", str(msk), "-o", str(tmp_path / "v"), "--inpainter", spec,
+                       "--save-confidence-raw", str(tmp_path / "c.npy")]) == 0
+    out = read_video(tmp_path / "v")[0]
+    grown = np.load(tmp_path / "c.npy") > 0  # the mask grown by --mask-dilate
+    assert grown[masks].all() and (np.load(tmp_path / "c.npy")[grown] == Confidence.HALLUCINATED).all()
+    assert (out[~grown] == dirty[~grown]).all()
+    assert (out == out[0]).all(), "a static view gets the same fill in every frame"
+    assert clean.main([str(src), "--mask", str(msk), "-o", str(tmp_path / "w"), "--inpainter", spec,
+                       "--fill", "propainter"]) == 2
 
 
 def test_cli_rejects_mask_count_mismatch(tmp_path, scene):

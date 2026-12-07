@@ -37,9 +37,14 @@ FrameDetector = Callable[[np.ndarray], np.ndarray]
 
 def load_detector(spec: str) -> FrameDetector:
     """'package.module:function' (or 'path/to/file.py:function') -> the callable."""
+    return load_attribute(spec, "--detector")
+
+
+def load_attribute(spec: str, option: str):
+    """'package.module:name' or 'path/to/file.py:name' -> that attribute of the module."""
     module_name, _, func_name = spec.partition(":")
     if not func_name:
-        raise ValueError(f"--detector needs module:function, got {spec!r}")
+        raise ValueError(f"{option} needs module:function, got {spec!r}")
     if module_name.endswith(".py"):
         path = Path(module_name).resolve()
         sys.path.insert(0, str(path.parent))

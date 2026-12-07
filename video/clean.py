@@ -11,6 +11,9 @@ Examples
   # fill what no frame revealed with ProPainter (GPU; needs PROPAINTER_DIR, see vclean/propainter.py)
   python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --fill propainter
 
+  # ... or with a single-image model, e.g. the images team's LaMa (see vclean/inpainter.py)
+  python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --inpainter ../mask_repair/repair_pipeline.py:LamaBackend
+
 Outputs: the cleaned video, and optionally the mask used and a confidence map
 (orange = computed back exactly, green = copied from other frames, red = invented by the fill stage).
 Long videos are processed in chunks that fit --memory-gb, and written as they are done.
@@ -31,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vclean.align import Aligner  # noqa: E402
 from vclean.detect import detect_overlays  # noqa: E402
 from vclean.framedetect import detect_with_frame_detector, load_detector  # noqa: E402
+from vclean.inpainter import load_inpainter  # noqa: E402
 from vclean.mask import dilate_masks  # noqa: E402
 from vclean.propainter import ProPainterNotFound, ProPainterOptions, find_propainter  # noqa: E402
 from vclean.restore import FILLS, RestoreStats, restore, visualise_confidence  # noqa: E402
@@ -59,6 +63,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--fill", choices=FILLS, default="telea",
                    help="what invents the pixels no frame revealed: OpenCV telea/ns (CPU, fast) "
                         "or propainter (GPU). Default telea")
+    p.add_argument("--inpainter", help="fill with a single-image model instead of --fill: module:name or "
+                                       "path/file.py:name, (frame BGR uint8, mask 0/255) -> frame; a class is "
+                                       "instantiated, e.g. repair_pipeline.py:LamaBackend")
     pp = p.add_argument_group("ProPainter (--fill propainter)")
     pp.add_argument("--propainter-dir", help="clone of github.com/sczhou/ProPainter (default: $PROPAINTER_DIR)")
     pp.add_argument("--propainter-python", help="python with ProPainter's requirements (default: $PROPAINTER_PYTHON or this one)")
@@ -80,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--save-confidence-raw", help=".npy file with the raw confidence codes (T,H,W uint8)")
     p.add_argument("--lossless", action="store_true", help="lossless H.264 output (for evaluation)")
     args = p.parse_args(argv)
+    if args.inpainter and args.fill == "propainter":
+        print("error: --inpainter replaces --fill: give one of them", file=sys.stderr)
+        return 2
     if args.fill == "propainter":
         try:
             find_propainter(args.propainter_dir)  # before any slow work
@@ -92,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
                                    fp16=not args.propainter_fp32, max_pixels=args.propainter_max_pixels,
                                    chunk=args.propainter_chunk, extra_args=tuple(shlex.split(args.propainter_args)))
     detector = load_detector(args.detector) if args.detector and not args.mask else None
+    inpainter = load_inpainter(args.inpainter) if args.inpainter else None  # loads the model now
     with ExitStack() as files:
         reader = files.enter_context(FrameReader(args.input, args.max_frames))
         h, w = reader.size
@@ -152,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
                                                       fill=args.fill, propainter=propainter,
                                                       alpha=not args.no_alpha, first_frame=chunk.first,
                                                       targets=range(chunk.keep.start, chunk.keep.stop),
-                                                      aligner=aligner)
+                                                      aligner=aligner, inpainter=inpainter)
             except ProPainterNotFound as e:
                 print(f"error: {e}", file=sys.stderr)
                 return 2
