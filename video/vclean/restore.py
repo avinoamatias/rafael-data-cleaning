@@ -16,7 +16,6 @@ Every output pixel is labelled in a confidence map (see Confidence).
 from __future__ import annotations
 
 import time
-import warnings
 from dataclasses import dataclass, field
 from enum import IntEnum
 
@@ -134,7 +133,8 @@ def _fill_region(frames, masks, usable, aligner, t, region, out, filled, window,
     target = frames[t, y0:y1, x0:x1].astype(np.float32)
     ring = (cv2.dilate(hole.astype(np.uint8), ring_kernel) > 0) & ~masks[t, y0:y1, x0:x1]
 
-    candidates, uses = [], []
+    # samples[k] holds each pixel's k-th accepted sample: at most `votes` per pixel are kept
+    samples = np.full((votes, *crop_shape, 3), np.nan, np.float32)
     count = np.zeros(crop_shape, np.int32)
     for d in _offsets(window):
         s = t + d
@@ -145,38 +145,36 @@ def _fill_region(frames, masks, usable, aligner, t, region, out, filled, window,
             continue
         # usable = inside the neighbour's frame and not overlay there
         valid = warp_to(usable[s], h, crop_shape, (x0, y0), nearest=True) > 0
-        if not (valid & hole).any():
-            continue  # this neighbour hides the same pixels (e.g. camera did not move)
+        use = valid & hole & (count < votes)
+        if not use.any():
+            continue  # this neighbour hides the same pixels (e.g. camera did not move), or all have votes
         check = ring & valid
-        if check.sum() < min_ring_px:
+        if np.count_nonzero(check) < min_ring_px:
             continue  # cannot verify this neighbour here: do not trust it
-        warped = warp_to(frames[s], h, crop_shape, (x0, y0)).astype(np.float32)
+        warped = warp_to(frames[s], h, crop_shape, (x0, y0))
+        on_ring, ref = warped[check].astype(np.float32), target[check]
         # exposure may differ between frames: match per-channel gain on the ring
-        gain = (target[check].mean(0) + 1) / (warped[check].mean(0) + 1)
-        warped *= np.clip(gain, 0.8, 1.25)
-        err = np.median(np.abs(warped[check] - target[check]).mean(-1))
+        gain = np.clip((ref.mean(0) + 1) / (on_ring.mean(0) + 1), 0.8, 1.25)
+        err = np.median(np.abs(on_ring * gain - ref).mean(-1))
         if err > ring_tol:
             continue
 
-        use = valid & hole & (count < votes)
-        if not use.any():
-            continue
-        candidates.append(warped)
-        uses.append(use)
+        ys, xs = np.nonzero(use)
+        samples[count[ys, xs], ys, xs] = warped[ys, xs].astype(np.float32) * gain
         count += use
         if (count[hole] >= votes).all():
             break
 
-    if not candidates:
-        return
-    stack = np.stack(candidates)
-    stack[~np.stack(uses)] = np.nan
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN pixels = nothing found
-        median = np.nanmedian(stack, axis=0)
     got = hole & (count > 0)
+    if not got.any():
+        return
+    # median of each pixel's samples (count of them, 1..votes): NaNs sort last
+    ranked = np.sort(samples[:, got], axis=0)  # (votes, n, 3)
+    n = count[got]
+    idx = np.arange(len(n))
+    median = (ranked[(n - 1) // 2, idx] + ranked[n // 2, idx]) / 2
     crop = out[t, y0:y1, x0:x1]
-    crop[got] = np.clip(np.rint(median[got]), 0, 255).astype(np.uint8)
+    crop[got] = np.clip(np.rint(median), 0, 255).astype(np.uint8)
     filled[t, y0:y1, x0:x1] |= got
 
 
