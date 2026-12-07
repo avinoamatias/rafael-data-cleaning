@@ -28,8 +28,9 @@ Cascade – each stage only handles what the previous one left behind:
 2. **Mask** – threshold, morphology, dilation (3–9 px), temporal smoothing; SAM 2 tracking
    for overlays that move a little.
 3. **Restore**
-   1. Inverse alpha blending for semi-transparent watermarks (Dekel et al., CVPR 2017).
-   2. Copy real pixels from aligned neighbouring frames (homography / optical flow).
+   1. Copy real pixels from aligned neighbouring frames (homography / optical flow).
+   2. Inverse alpha blending for semi-transparent watermarks (Dekel et al., CVPR 2017):
+      opacity fitted from the copies of step 1, then computed back from each frame's own pixels.
    3. Flow-guided video inpainting (ProPainter / E2FGVI) for the remainder.
    4. Spatial inpainting (LaMa) or video diffusion for holes never revealed.
 4. **Output** – clean video + per-frame mask + confidence map (restored / copied / hallucinated).
