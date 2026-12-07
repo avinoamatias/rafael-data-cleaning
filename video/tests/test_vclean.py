@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from vclean.align import Aligner  # noqa: E402
 from vclean.detect import detect_overlays  # noqa: E402
 from vclean.mask import clean_mask, fill_holes, temporal_smooth  # noqa: E402
 from vclean.restore import Confidence, restore  # noqa: E402
@@ -34,6 +35,31 @@ def scene():
     dirty = clean.copy()
     dirty[masks] = 0
     return clean, dirty, masks
+
+
+def test_aligner_composes_far_pairs_accurately(scene):
+    clean, _, _ = scene
+    al = Aligner(clean)
+    ys, xs = np.mgrid[0:H:8, 0:W:8]
+    pts = np.stack([xs.ravel(), ys.ravel()], -1).astype(np.float32).reshape(-1, 1, 2)
+
+    def error(src, dst):  # mean displacement error over the frame, in pixels
+        moved = cv2.perspectiveTransform(pts, al.homography(src, dst))
+        return np.linalg.norm(moved - (pts + [(src - dst) * STEP, 0]), axis=-1).mean()
+
+    assert error(2, 3) < 0.15
+    assert error(2, 12) < 1.0  # composed from 10 consecutive steps
+    round_trip = al.homography(12, 2) @ al.homography(2, 12)
+    assert np.allclose(round_trip / round_trip[2, 2], np.eye(3), atol=1e-6)
+
+
+def test_aligner_splits_at_scene_cut(scene):
+    clean, _, _ = scene
+    other = np.random.default_rng(1).integers(0, 255, clean.shape, np.uint8)
+    al = Aligner(np.concatenate([clean[:8], other[:4]]))
+    assert al.failed_steps()[0] == 7
+    assert al.homography(2, 9) is None
+    assert al.homography(0, 7) is not None
 
 
 def test_temporal_fill_recovers_real_pixels(scene):

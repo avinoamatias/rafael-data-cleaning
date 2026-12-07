@@ -44,13 +44,25 @@ class RestoreStats:
     copied_px: int = 0
     hallucinated_px: int = 0
     seconds: dict = field(default_factory=dict)
+    notes: list = field(default_factory=list)
 
     def summary(self) -> str:
         total = max(self.masked_px, 1)
         timing = ", ".join(f"{k} {v:.1f}s" for k, v in self.seconds.items())
-        return (f"masked pixels: {self.masked_px:,} | copied from other frames: "
-                f"{100 * self.copied_px / total:.1f}% | invented: "
-                f"{100 * self.hallucinated_px / total:.1f}% | {timing}")
+        lines = [f"masked pixels: {self.masked_px:,} | copied from other frames: "
+                 f"{100 * self.copied_px / total:.1f}% | invented: "
+                 f"{100 * self.hallucinated_px / total:.1f}% | {timing}"]
+        return "\n".join(lines + [f"note: {n}" for n in self.notes])
+
+
+def _ranges(ts: list[int]) -> str:
+    """[3, 4, 5, 9] -> '3-6, 9-10' (each t is the step t -> t+1)."""
+    parts, start = [], ts[0]
+    for a, b in zip(ts, ts[1:] + [None]):
+        if b != a + 1:
+            parts.append(f"{start}-{a + 1}")
+            start = b
+    return ", ".join(parts)
 
 
 def _offsets(window: int):
@@ -83,6 +95,7 @@ def temporal_fill(frames: np.ndarray, masks: np.ndarray, aligner: Aligner | None
     out = frames.copy()
     filled = np.zeros_like(masks)
     aligner = aligner or Aligner(frames, masks)
+    usable = (~masks).astype(np.uint8)
     ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_px + 1, 2 * ring_px + 1))
 
     for t in range(t_count):
@@ -104,10 +117,11 @@ def temporal_fill(frames: np.ndarray, masks: np.ndarray, aligner: Aligner | None
             h = aligner.homography(s, t)
             if h is None:
                 continue
-            warped = warp_to(frames[s], h, crop_shape, (x0, y0)).astype(np.float32)
             # usable = inside the neighbour's frame and not overlay there
-            usable_src = (~masks[s]).astype(np.uint8)
-            valid = warp_to(usable_src, h, crop_shape, (x0, y0), nearest=True) > 0
+            valid = warp_to(usable[s], h, crop_shape, (x0, y0), nearest=True) > 0
+            if not (valid & hole).any():
+                continue  # this neighbour hides the same pixels (e.g. camera did not move)
+            warped = warp_to(frames[s], h, crop_shape, (x0, y0)).astype(np.float32)
 
             check = ring & valid
             if check.sum() >= min_ring_px:
@@ -166,7 +180,15 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
 
     if method == "temporal":
         start = time.time()
-        out, filled = temporal_fill(out, masks, window=window)
+        aligner = Aligner(frames, masks)
+        aligner.prepare()
+        stats.seconds["align"] = time.time() - start
+        failed = aligner.failed_steps()
+        if failed:
+            stats.notes.append(f"camera motion not found between frames {_ranges(failed)} "
+                               "(scene cut or blank frame): no copying across them")
+        start = time.time()
+        out, filled = temporal_fill(out, masks, aligner=aligner, window=window)
         confidence[filled] = Confidence.COPIED
         remaining &= ~filled
         stats.copied_px = int(filled.sum())

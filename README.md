@@ -37,7 +37,7 @@ Cascade – each stage only handles what the previous one left behind:
 | Module (`video/vclean/`) | In → out |
 |---|---|
 | `videoio.py` | video file / frame folder ↔ frame array; masks (PNG folder, single PNG, mask video) |
-| `align.py` | homography between any two frames: ORB, optical-flow fallback, chaining, ECC refinement |
+| `align.py` | camera motion between any two frames: consecutive steps estimated once in parallel (ORB / optical flow, robust ECC refinement), far pairs composed; scene cuts split the clip |
 | `detect.py` | frames → overlay score (screen-fixed vs world-fixed motion test) → mask |
 | `mask.py` | score → clean, dilated, temporally stable binary mask |
 | `restore.py` | frames + mask → clean frames + confidence map (copy from frames, then inpaint) |
