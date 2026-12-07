@@ -2,6 +2,9 @@
 
 ## Video part (`video/`)
 - Read `video/STATUS.md` first: context, what is done, results on the dirtying team's videos, and the prioritised to-do list.
+- The dirtying team's repo (`aviadhadad1234-hash/dirty-images`: videos, evaluators, the images team's fixer in `mask_repair/`) is expected cloned next to this one, at `../dirty-images`.
+- Mark finished work in the research doc too: https://claude.ai/artifact/Xgzp7Pk75goe8yFobQ5FXq, tab "Tab 1", section "משימות לפי שלב".
+- The user writes in Hebrew and wants short updates. Commit and push every change.
 - Our scope is video restoration only. Dirty videos and masks belong to the dirtying team, metrics to the evaluation team, the single-image detector to the images team: do not build their parts.
 - Tests: `.venv/bin/python -m pytest video/tests` (set `PROPAINTER_DIR` / `PROPAINTER_PYTHON` to include the ProPainter test).
 - No model names in commit messages.
