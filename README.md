@@ -37,7 +37,8 @@ Cascade – each stage only handles what the previous one left behind:
 
 | Module (`video/vclean/`) | In → out |
 |---|---|
-| `videoio.py` | video file / frame folder ↔ frame array; masks (PNG folder, single PNG, mask video) |
+| `videoio.py` | video file / frame folder ↔ frames, read and written frame by frame; masks (PNG folder, single PNG, mask video) |
+| `stream.py` | long videos in chunks that fit `--memory-gb` (default 4), overlapping by `--window` frames: a chunk's edge frames are only copied from, so copying matches a single pass |
 | `align.py` | camera motion between any two frames: consecutive steps estimated once in parallel (ORB / optical flow, robust ECC refinement), far pairs composed; scene cuts split the clip |
 | `detect.py` | frames → overlay score (screen-fixed vs world-fixed motion test) → mask |
 | `framedetect.py` | plugs in the images team's single-image detector (`--detector module:function`): runs it every N frames, fills the frames between, drops detections that move with the scene |

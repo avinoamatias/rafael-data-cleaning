@@ -60,16 +60,16 @@ class RestoreStats:
         lines = [f"masked pixels: {self.masked_px:,} | restored (alpha): "
                  f"{100 * self.restored_px / total:.1f}% | copied from other frames: "
                  f"{100 * self.copied_px / total:.1f}% | invented: "
-                 f"{100 * self.hallucinated_px / total:.1f}% | {timing}"]
+                 f"{100 * self.hallucinated_px / total:.1f}%" + (f" | {timing}" if timing else "")]
         return "\n".join(lines + [f"note: {n}" for n in self.notes])
 
 
-def _ranges(ts: list[int]) -> str:
-    """[3, 4, 5, 9] -> '3-6, 9-10' (each t is the step t -> t+1)."""
+def _ranges(ts: list[int], offset: int = 0) -> str:
+    """[3, 4, 5, 9] -> '3-6, 9-10' (each t is the step t -> t+1); `offset` is added to each."""
     parts, start = [], ts[0]
     for a, b in zip(ts, ts[1:] + [None]):
         if b != a + 1:
-            parts.append(f"{start}-{a + 1}")
+            parts.append(f"{start + offset}-{a + 1 + offset}")
             start = b
     return ", ".join(parts)
 
@@ -90,7 +90,8 @@ def _bbox(mask: np.ndarray, pad: int) -> tuple[int, int, int, int]:
 
 def temporal_fill(frames: np.ndarray, masks: np.ndarray, aligner: Aligner | None = None,
                   window: int = 30, votes: int = 5, ring_px: int = 8, ring_tol: float = 12.0,
-                  min_ring_px: int = 30) -> tuple[np.ndarray, np.ndarray]:
+                  min_ring_px: int = 30, out: np.ndarray | None = None,
+                  targets: range | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Fill masked pixels with real pixels from neighbouring frames.
 
     For each frame t, neighbours t±1, t±2, ... (up to `window`) are warped onto t.
@@ -101,15 +102,17 @@ def temporal_fill(frames: np.ndarray, masks: np.ndarray, aligner: Aligner | None
     Separate overlays (a logo in one corner, a timestamp in another) are handled
     one by one: small crops, and a person passing one does not block the other.
 
+    Writes into `out` if given (else a copy of `frames`); candidates are always read from `frames`.
+    targets: the frames to fill (default all); the others are only copied from.
     Returns (filled frames, bool map of pixels that were filled).
     """
-    out = frames.copy()
+    out = frames.copy() if out is None else out
     filled = np.zeros_like(masks)
     aligner = aligner or Aligner(frames, masks)
     usable = (~masks).astype(np.uint8)
     ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_px + 1, 2 * ring_px + 1))
 
-    for t in range(len(frames)):
+    for t in range(len(frames)) if targets is None else targets:
         if not masks[t].any():
             continue
         # holes closer than about two rings (e.g. letters of one caption) are one region
@@ -178,10 +181,11 @@ def _fill_region(frames, masks, usable, aligner, t, region, out, filled, window,
 
 
 def inpaint_spatial(frames: np.ndarray, masks: np.ndarray, radius: int = 5,
-                    method: str = "telea") -> np.ndarray:
-    """Per-frame OpenCV inpainting. Fast, good for thin strokes; blurry for big holes."""
+                    method: str = "telea", out: np.ndarray | None = None) -> np.ndarray:
+    """Per-frame OpenCV inpainting. Fast, good for thin strokes; blurry for big holes.
+    Writes into `out` if given (it may be `frames` itself), else into a copy."""
     flag = cv2.INPAINT_TELEA if method == "telea" else cv2.INPAINT_NS
-    out = frames.copy()
+    out = frames.copy() if out is None else out
     for t in range(len(frames)):
         if masks[t].any():
             out[t] = cv2.inpaint(frames[t], masks[t].astype(np.uint8) * 255, radius, flag)
@@ -190,7 +194,8 @@ def inpaint_spatial(frames: np.ndarray, masks: np.ndarray, radius: int = 5,
 
 def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", window: int = 30,
             fill: str = "telea", propainter: ProPainterOptions | None = None, alpha: bool = True,
-            ) -> tuple[np.ndarray, np.ndarray, RestoreStats]:
+            targets: range | None = None, first_frame: int = 0,
+            aligner: Aligner | None = None) -> tuple[np.ndarray, np.ndarray, RestoreStats]:
     """Run the cascade.
 
     method: 'temporal' = copy from aligned frames, then `fill` the rest;
@@ -199,56 +204,68 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
             be fitted (pixels marked RESTORED; they replace copies there).
     fill:   'telea' / 'ns' (OpenCV) or 'propainter'. Pixels it fills are marked
             HALLUCINATED: ProPainter also propagates real pixels, but does not say which.
-    Returns (restored frames, confidence map, stats).
+    targets: the frames to restore (default all). The others only serve as sources,
+            e.g. the context frames around a chunk (stream.py); they are returned as they are.
+    first_frame: number of frames[0] in the whole video (a chunk of it), for the notes.
+    aligner: an Aligner(frames, masks) to use, e.g. one given the steps a chunk shares with the
+            previous one (default: a new one).
+    Returns (restored frames, confidence map, stats of the target frames).
     """
     if fill not in FILLS:
         raise ValueError(f"unknown fill {fill!r}, expected one of {FILLS}")
     if fill == "propainter":
-        find_propainter((propainter or ProPainterOptions()).directory)  # fail before the slow part
-    stats = RestoreStats(masked_px=int(masks.sum()))
+        propainter = propainter or ProPainterOptions()
+        find_propainter(propainter.directory)  # fail before the slow part
+    targets = range(len(frames)) if targets is None else targets
+    sel = slice(targets.start, targets.stop)
+    stats = RestoreStats(masked_px=int(masks[sel].sum()))
     confidence = np.zeros(masks.shape, np.uint8)
-    out = frames
-    remaining = masks.copy()
+    out = frames.copy()  # the only full copy: every stage below writes into it
 
     if method == "temporal":
         start = time.time()
-        aligner = Aligner(frames, masks)
+        aligner = aligner or Aligner(frames, masks)
         aligner.prepare()
         stats.seconds["align"] = time.time() - start
-        failed = aligner.failed_steps()
+        failed = [t for t in aligner.failed_steps() if t in targets]
         if failed:
-            stats.notes.append(f"camera motion not found between frames {_ranges(failed)} "
+            stats.notes.append(f"camera motion not found between frames {_ranges(failed, first_frame)} "
                                "(scene cut or blank frame): no copying across them")
         start = time.time()
-        out, filled = temporal_fill(out, masks, aligner=aligner, window=window)
+        _, filled = temporal_fill(frames, masks, aligner=aligner, window=window, out=out, targets=targets)
+        del aligner
         stats.seconds["temporal"] = time.time() - start
-        restored = np.zeros_like(masks)
-        if alpha and filled.any():
+        confidence[filled] = Confidence.COPIED
+        if alpha and filled[sel].any():
             start = time.time()
-            fit = fit_alpha(frames, masks, out, filled)
+            fit = fit_alpha(frames[sel], masks[sel], out[sel], filled[sel])
             if fit is not None and fit.ok.any():
-                inverted, restored = invert_alpha(frames, masks, fit)
-                out = np.where(restored[..., None], inverted, out)
+                # restored pixels replace the copies there: computed from the frame's own pixel
+                _, restored = invert_alpha(frames[sel], masks[sel], fit, out=out[sel])
+                confidence[sel][restored] = Confidence.RESTORED
                 stats.notes.append(f"semi-transparent overlay: opacity fitted at {int(fit.ok.sum()):,} pixels "
                                    f"(median alpha {np.median(1 - fit.a[fit.ok]):.2f})")
             stats.seconds["alpha"] = time.time() - start
-        copied = filled & ~restored
-        confidence[restored] = Confidence.RESTORED
-        confidence[copied] = Confidence.COPIED
-        remaining &= ~(filled | restored)
-        stats.restored_px = int(restored.sum())
-        stats.copied_px = int(copied.sum())
+        del filled
+        stats.restored_px = int(np.count_nonzero(confidence[sel] == Confidence.RESTORED))
+        stats.copied_px = int(np.count_nonzero(confidence[sel] == Confidence.COPIED))
     elif method != "spatial":
         raise ValueError(f"unknown method {method!r}")
 
-    if remaining.any():
+    # still to fill; outside the targets that is the whole overlay
+    remaining = masks & (confidence == Confidence.ORIGINAL)
+    hole = remaining[sel]
+    if hole.any():
         start = time.time()
         if fill == "propainter":
-            out = propainter_fill(out, remaining, propainter)
+            # neighbouring frames help ProPainter; their overlay stays marked, so it is not copied in
+            lo, hi = max(sel.start - propainter.context, 0), min(sel.stop + propainter.context, len(frames))
+            done = propainter_fill(out[lo:hi], remaining[lo:hi], propainter)
+            out[sel][hole] = done[sel.start - lo:sel.stop - lo][hole]
         else:
-            out = inpaint_spatial(out, remaining, method=fill)
-        confidence[remaining] = Confidence.HALLUCINATED
-        stats.hallucinated_px = int(remaining.sum())
+            inpaint_spatial(out[sel], hole, method=fill, out=out[sel])
+        confidence[sel][hole] = Confidence.HALLUCINATED
+        stats.hallucinated_px = int(hole.sum())
         stats.seconds[fill] = time.time() - start
 
     return out, confidence, stats
@@ -256,8 +273,9 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
 
 def visualise_confidence(frames: np.ndarray, confidence: np.ndarray, alpha: float = 0.6) -> np.ndarray:
     """Tint restored pixels: green = copied, orange = restored, red = invented."""
-    vis = frames.astype(np.float32).copy()
+    vis = frames.copy()
     for code, colour in CONFIDENCE_COLOURS.items():
         sel = confidence == code
-        vis[sel] = (1 - alpha) * vis[sel] + alpha * np.array(colour, np.float32)
-    return vis.astype(np.uint8)
+        tinted = (1 - alpha) * vis[sel].astype(np.float32) + alpha * np.array(colour, np.float32)
+        vis[sel] = tinted.astype(np.uint8)
+    return vis

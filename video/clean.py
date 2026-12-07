@@ -13,6 +13,7 @@ Examples
 
 Outputs: the cleaned video, and optionally the mask used and a confidence map
 (orange = computed back exactly, green = copied from other frames, red = invented by the fill stage).
+Long videos are processed in chunks that fit --memory-gb, and written as they are done.
 """
 from __future__ import annotations
 
@@ -20,18 +21,21 @@ import argparse
 import shlex
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from vclean.align import Aligner  # noqa: E402
 from vclean.detect import detect_overlays  # noqa: E402
 from vclean.framedetect import detect_with_frame_detector, load_detector  # noqa: E402
 from vclean.mask import dilate_masks  # noqa: E402
 from vclean.propainter import ProPainterNotFound, ProPainterOptions, find_propainter  # noqa: E402
-from vclean.restore import FILLS, restore, visualise_confidence  # noqa: E402
-from vclean.videoio import read_masks, read_video, write_masks, write_video  # noqa: E402
+from vclean.restore import FILLS, RestoreStats, restore, visualise_confidence  # noqa: E402
+from vclean.stream import BYTES_PER_PIXEL, MaskCountError, frames_that_fit, iter_chunks  # noqa: E402
+from vclean.videoio import FrameReader, MaskReader, NpyWriter, VideoWriter, write_masks  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -68,6 +72,9 @@ def main(argv: list[str] | None = None) -> int:
                     help='extra arguments for inference_propainter.py, e.g. "--neighbor_length 6"')
     p.add_argument("--window", type=int, default=30, help="how many frames back/forward to search (default 30)")
     p.add_argument("--max-frames", type=int, default=None, help="process only the first N frames")
+    p.add_argument("--memory-gb", type=float, default=4.0,
+                   help="RAM for the frames being processed; a longer video is processed in chunks "
+                        "of that size, overlapping by --window frames (default 4)")
     p.add_argument("--save-mask", help="folder to write the mask used (PNG per frame)")
     p.add_argument("--save-confidence", help="video/folder for the confidence visualisation")
     p.add_argument("--save-confidence-raw", help=".npy file with the raw confidence codes (T,H,W uint8)")
@@ -81,49 +88,128 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     start = time.time()
-    frames, fps = read_video(args.input, args.max_frames)
-    t_count, h, w = frames.shape[:3]
-    print(f"read {t_count} frames {w}x{h} @ {fps:.1f} fps")
-
-    if args.mask:
-        masks = read_masks(args.mask, t_count, (h, w), allow_extra=args.max_frames is not None)
-        masks = dilate_masks(masks, args.mask_dilate)
-        print(f"masks loaded: {masks.mean() * 100:.2f}% of pixels")
-    else:
-        masks, infos = detect_overlays(frames, window=args.detect_window)
-        moving = sum(i["camera_moves"] for i in infos)
-        print(f"motion-based detection: {masks.mean() * 100:.2f}% of pixels "
-              f"({moving}/{len(infos)} windows had camera motion)")
-        if args.detector:
-            found, info = detect_with_frame_detector(frames, load_detector(args.detector), every=args.detector_every)
-            print(f"--detector on {len(info['sampled_frames'])} frames: {found.mean() * 100:.2f}% of pixels, "
-                  f"{info['rejected_scene_regions']} regions dropped as part of the scene")
-            masks |= found
-        elif moving == 0:
-            print("warning: no camera motion found, so motion-based detection has no evidence. "
-                  "Pass --mask or --detector.", file=sys.stderr)
-
     propainter = ProPainterOptions(directory=args.propainter_dir, python=args.propainter_python,
                                    fp16=not args.propainter_fp32, max_pixels=args.propainter_max_pixels,
                                    chunk=args.propainter_chunk, extra_args=tuple(shlex.split(args.propainter_args)))
-    try:
-        restored, confidence, stats = restore(frames, masks, method=args.method, window=args.window,
-                                              fill=args.fill, propainter=propainter, alpha=not args.no_alpha)
-    except ProPainterNotFound as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-    print(stats.summary())
+    detector = load_detector(args.detector) if args.detector and not args.mask else None
+    with ExitStack() as files:
+        reader = files.enter_context(FrameReader(args.input, args.max_frames))
+        h, w = reader.size
+        fps = reader.fps
+        n_hint = reader.count_hint
+        print(f"input: {w}x{h} @ {fps:.1f} fps, {n_hint if n_hint else 'unknown number of'} frames")
+        mask_reader = None
+        if args.mask:
+            mask_reader = files.enter_context(MaskReader(args.mask, (h, w)))
+            n_masks = mask_reader.count
+            if n_masks is not None and n_hint is not None and n_masks != n_hint \
+                    and not (args.max_frames is not None and n_masks > n_hint):
+                message = f"{n_masks} masks for {n_hint} frames in {args.mask}"
+                if reader.count_exact:
+                    print(f"error: {message}", file=sys.stderr)
+                    return 2
+                print(f"warning: {message} (frame count from the video's metadata)", file=sys.stderr)
 
-    write_video(args.output, restored, fps, lossless=args.lossless)
-    if args.save_mask:
-        write_masks(args.save_mask, masks)
-    if args.save_confidence:
-        write_video(args.save_confidence, visualise_confidence(restored, confidence), fps)
-    if args.save_confidence_raw:
-        Path(args.save_confidence_raw).parent.mkdir(parents=True, exist_ok=True)
-        np.save(args.save_confidence_raw, confidence)
-    print(f"done in {time.time() - start:.1f}s -> {args.output}")
+        context = args.window
+        capacity = frames_that_fit((h, w), args.memory_gb)
+        if capacity < 3 * context:
+            capacity = 3 * context
+            print(f"warning: --memory-gb {args.memory_gb} holds fewer than {capacity} frames at {w}x{h}; "
+                  f"using {capacity} (~{capacity * BYTES_PER_PIXEL * h * w / 1e9:.1f} GB). "
+                  "A smaller --window needs less.", file=sys.stderr)
+        chunked = n_hint is None or n_hint > capacity
+        if chunked:
+            print(f"processing in chunks of up to {capacity} frames ({context} shared with each neighbour) "
+                  f"to stay within --memory-gb {args.memory_gb}")
+
+        out = files.enter_context(VideoWriter(args.output, fps, lossless=args.lossless))
+        vis = files.enter_context(VideoWriter(args.save_confidence, fps)) if args.save_confidence else None
+        raw = files.enter_context(NpyWriter(args.save_confidence_raw)) if args.save_confidence_raw else None
+        total = RestoreStats()
+        known_steps: dict[int, np.ndarray | None] = {}  # frame t -> t+1, whole-video numbering
+        motion_windows = [0, 0]  # with camera motion, all
+        chunks = iter_chunks(reader, capacity, context, mask_reader)
+        while True:
+            try:
+                chunk = next(chunks, None)
+            except MaskCountError as e:
+                print(f"error: {e} (output so far is in {args.output})", file=sys.stderr)
+                return 2
+            if chunk is None:
+                break
+            a, b = chunk.core_range
+            where = f"frames {a}-{b - 1}: " if chunked else ""
+            frames = chunk.frames
+            if chunk.masks is not None:
+                masks = dilate_masks(chunk.masks, args.mask_dilate)
+            else:
+                masks = _detect(frames, args, detector, where, motion_windows)
+            # camera steps between frames shared with the previous chunk are known already
+            aligner = Aligner(frames, masks, steps={t - chunk.first: h for t, h in known_steps.items()
+                                                    if chunk.first <= t < chunk.first + len(frames) - 1})
+            try:
+                restored, confidence, stats = restore(frames, masks, method=args.method, window=args.window,
+                                                      fill=args.fill, propainter=propainter,
+                                                      alpha=not args.no_alpha, first_frame=chunk.first,
+                                                      targets=range(chunk.keep.start, chunk.keep.stop),
+                                                      aligner=aligner)
+            except ProPainterNotFound as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+            if args.method == "temporal":
+                known_steps = {chunk.first + t: h for t, h in enumerate(aligner.steps)}
+            del aligner
+            keep = chunk.keep
+            _add(total, stats, notes=not chunked)  # chunked: notes are in each chunk's line
+            if chunked:
+                print(where + stats.summary())
+            out.write(restored[keep])
+            if args.save_mask:
+                write_masks(args.save_mask, masks[keep], first=a)
+            if vis is not None:
+                vis.write(visualise_confidence(restored[keep], confidence[keep]))
+            if raw is not None:
+                raw.write(confidence[keep])
+            del restored, confidence, masks
+        n_frames = reader.count
+        extra = mask_reader.remaining() if mask_reader is not None and args.max_frames is None else 0
+
+    if extra:
+        print(f"warning: {args.mask} has {extra} more masks than the video has frames", file=sys.stderr)
+    if not args.mask and motion_windows[0] == 0 and detector is None:
+        print("warning: no camera motion found, so motion-based detection has no evidence. "
+              "Pass --mask or --detector.", file=sys.stderr)
+    print(total.summary())
+    print(f"done: {n_frames} frames in {time.time() - start:.1f}s -> {args.output}")
     return 0
+
+
+def _detect(frames: np.ndarray, args: argparse.Namespace, detector, where: str, motion_windows: list[int]) -> np.ndarray:
+    """Overlay masks for a chunk: motion-based detection, plus --detector if given."""
+    masks, infos = detect_overlays(frames, window=args.detect_window)
+    moving = sum(i["camera_moves"] for i in infos)
+    motion_windows[0] += moving
+    motion_windows[1] += len(infos)
+    print(f"{where}motion-based detection: {masks.mean() * 100:.2f}% of pixels "
+          f"({moving}/{len(infos)} windows had camera motion)")
+    if detector is not None:
+        found, info = detect_with_frame_detector(frames, detector, every=args.detector_every)
+        print(f"{where}--detector on {len(info['sampled_frames'])} frames: {found.mean() * 100:.2f}% of pixels, "
+              f"{info['rejected_scene_regions']} regions dropped as part of the scene")
+        masks |= found
+    return masks
+
+
+def _add(total: RestoreStats, stats: RestoreStats, notes: bool = True) -> None:
+    """Add one chunk's results (its core frames only) to `total`."""
+    total.masked_px += stats.masked_px
+    total.restored_px += stats.restored_px
+    total.copied_px += stats.copied_px
+    total.hallucinated_px += stats.hallucinated_px
+    for stage, seconds in stats.seconds.items():
+        total.seconds[stage] = total.seconds.get(stage, 0.0) + seconds
+    if notes:
+        total.notes += stats.notes
 
 
 if __name__ == "__main__":

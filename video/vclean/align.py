@@ -38,12 +38,14 @@ class Aligner:
     `homography(src, dst)` maps pixel coordinates of frame src onto frame dst. The
     first call estimates all consecutive steps; frames separated by a failed step
     (scene cut, blank frame) are in different segments and get None.
+    `steps` may give steps already known (t -> {t -> t+1 matrix or None}), e.g. those of
+    the frames a chunk shares with the previous one (stream.py); they are not re-estimated.
     """
 
     def __init__(self, frames: np.ndarray, masks: np.ndarray | None = None,
                  n_features: int = 3000, ransac_px: float = 3.0, min_inliers: int = 15,
                  work_side: int = 960, ecc_side: int = 480, min_correlation: float = 0.5,
-                 workers: int | None = None):
+                 workers: int | None = None, steps: dict[int, np.ndarray | None] | None = None):
         self.frames = frames
         self.masks = masks
         self.n_features = n_features
@@ -54,6 +56,7 @@ class Aligner:
         self.min_correlation = min_correlation
         self.workers = workers or os.cpu_count() or 1
         self._features: dict[int, FrameFeatures] = {}
+        self._known = dict(steps or {})
         self._steps: list[np.ndarray | None] | None = None  # [t]: frame t -> frame t+1
         self._to_frame: list[np.ndarray] = []  # [t]: segment's first frame -> frame t
         self._from_frame: list[np.ndarray] = []  # inverses of _to_frame
@@ -68,9 +71,11 @@ class Aligner:
             return
         start = time.perf_counter()
         t_count = len(self.frames)
+        todo = [t for t in range(t_count - 1) if t not in self._known]
         with ThreadPoolExecutor(self.workers) as pool:  # OpenCV releases the GIL
-            list(pool.map(self.features, range(t_count)))
-            steps = list(pool.map(self._estimate_step, range(t_count - 1)))
+            list(pool.map(self.features, sorted(set(todo) | {t + 1 for t in todo})))
+            found = dict(zip(todo, pool.map(self._estimate_step, todo)))
+        steps = [self._known[t] if t in self._known else found[t] for t in range(t_count - 1)]
         segment, acc = 0, np.eye(3)
         to_frame = [acc]
         for t, step in enumerate(steps):
@@ -95,6 +100,12 @@ class Aligner:
             return None
         h = self._to_frame[dst] @ self._from_frame[src]
         return h / h[2, 2]
+
+    @property
+    def steps(self) -> list[np.ndarray | None]:
+        """[t]: the matrix of frame t -> t+1, None where it failed."""
+        self.prepare()
+        return list(self._steps)
 
     def failed_steps(self) -> list[int]:
         """Frames t whose step t -> t+1 could not be estimated (segment boundaries)."""

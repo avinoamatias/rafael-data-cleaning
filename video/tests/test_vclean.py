@@ -21,7 +21,10 @@ from vclean.framedetect import detect_with_frame_detector  # noqa: E402
 from vclean.mask import clean_mask, fill_holes, temporal_smooth  # noqa: E402
 from vclean.propainter import ProPainterNotFound, from_process, process_size, to_process  # noqa: E402
 from vclean.restore import Confidence, restore  # noqa: E402
-from vclean.videoio import read_masks, read_video, write_masks, write_video  # noqa: E402
+from vclean.stream import iter_chunks  # noqa: E402
+from vclean.videoio import FrameReader, MaskReader, read_masks, read_video, write_masks, write_video  # noqa: E402
+
+import clean  # noqa: E402
 
 H, W, T, STEP = 96, 128, 16, 3
 BOX = (slice(40, 60), slice(50, 74))
@@ -54,6 +57,10 @@ def test_aligner_composes_far_pairs_accurately(scene):
     assert error(2, 12) < 1.0  # composed from 10 consecutive steps
     round_trip = al.homography(12, 2) @ al.homography(2, 12)
     assert np.allclose(round_trip / round_trip[2, 2], np.eye(3), atol=1e-6)
+    # a later chunk given the steps it shares with this one does not estimate them again
+    part = Aligner(clean[8:], steps={t - 8: h for t, h in enumerate(al.steps) if t >= 8})
+    assert np.allclose(part.homography(0, 4), al.homography(8, 12))
+    assert not part._features, "known steps must not be estimated again"
 
 
 def test_aligner_splits_at_scene_cut(scene):
@@ -246,3 +253,73 @@ def test_propainter_fills_only_the_hole(scene):
     err = np.abs(out.astype(int) - clean.astype(int))[masks].mean()
     err_telea = np.abs(telea.astype(int) - clean.astype(int))[masks].mean()
     assert err < err_telea, f"ProPainter {err:.1f} vs OpenCV {err_telea:.1f} mean abs error in the hole"
+    # a chunk's core only: the frames around it are context, returned untouched
+    part, conf_part, stats = restore(dirty, masks, method="spatial", fill="propainter", targets=range(4, 9))
+    assert (part[:4] == dirty[:4]).all() and (part[9:] == dirty[9:]).all() and not conf_part[9:].any()
+    assert (conf_part[4:9][masks[4:9]] == Confidence.HALLUCINATED).all()
+    assert stats.hallucinated_px == masks[4:9].sum()
+    assert np.abs(part[4:9].astype(int) - clean[4:9].astype(int))[masks[4:9]].mean() < err_telea
+
+
+def _as_folders(tmp_path, frames, masks):
+    write_video(tmp_path / "in", frames, 25)  # PNG folder: lossless, exact frame count
+    write_masks(tmp_path / "masks", masks)
+    return tmp_path / "in", tmp_path / "masks"
+
+
+def test_chunks_cover_every_frame_once_with_context(tmp_path, scene):
+    _, dirty, masks = scene
+    src, msk = _as_folders(tmp_path, dirty, masks)
+    with FrameReader(src) as frames, MaskReader(msk, (H, W)) as mask_reader:
+        cores = []
+        for chunk in iter_chunks(frames, capacity=7, context=2, masks=mask_reader):
+            a, b = chunk.core_range
+            cores.append((a, b))
+            n = len(chunk.frames)
+            assert (chunk.frames == dirty[chunk.first:chunk.first + n]).all()
+            assert (chunk.masks == masks[chunk.first:chunk.first + n]).all()
+            assert a - chunk.first >= min(2, a) and chunk.first + n - b >= min(2, T - b), "context on both sides"
+    assert cores[0][0] == 0 and cores[-1][1] == T and len(cores) > 1
+    assert all(prev[1] == nxt[0] for prev, nxt in zip(cores, cores[1:])), "cores are contiguous"
+
+
+def test_cli_in_chunks_matches_one_pass(tmp_path, scene):
+    _, dirty, masks = scene
+    src, msk = _as_folders(tmp_path, dirty, masks)
+    results = {}
+    for name, memory in (("one", "1"), ("chunks", "0.00155")):  # 0.00155 GB = 9 frames of 128x96
+        out = tmp_path / name
+        # copying must match exactly; alpha is left out: its opacity is fitted per chunk, by design
+        assert clean.main([str(src), "--mask", str(msk), "-o", str(out / "v"), "--window", "3", "--no-alpha",
+                           "--memory-gb", memory, "--save-confidence-raw", str(out / "c.npy")]) == 0
+        results[name] = (read_video(out / "v")[0], np.load(out / "c.npy"))
+    (one, conf_one), (chunks, conf_chunks) = results["one"], results["chunks"]
+    assert one.shape == chunks.shape == dirty.shape and conf_one.shape == masks.shape
+    assert (conf_one == conf_chunks).all()
+    assert (conf_one == Confidence.COPIED).any()
+    assert np.abs(one.astype(int) - chunks.astype(int)).max() <= 1
+
+
+def test_cli_in_chunks_detects_and_writes_every_output(tmp_path, scene):
+    _, dirty, masks = scene
+    src, _ = _as_folders(tmp_path, dirty, masks)
+    o = tmp_path / "o"
+    assert clean.main([str(src), "-o", str(o / "v.mp4"), "--window", "3", "--memory-gb", "0.00155",
+                       "--save-mask", str(o / "m"), "--save-confidence", str(o / "c.mp4"),
+                       "--save-confidence-raw", str(o / "c.npy")]) == 0
+    assert read_video(o / "v.mp4")[0].shape == dirty.shape
+    assert read_video(o / "c.mp4")[0].shape == dirty.shape
+    found = read_masks(o / "m", T, (H, W))
+    assert np.load(o / "c.npy").shape == (T, H, W)
+    assert (found & masks).sum() / masks.sum() > 0.9, "the box is detected in every chunk"
+
+
+def test_cli_rejects_mask_count_mismatch(tmp_path, scene):
+    _, dirty, masks = scene
+    src, _ = _as_folders(tmp_path, dirty, masks)
+    write_masks(tmp_path / "short", masks[:-2])
+    assert clean.main([str(src), "--mask", str(tmp_path / "short"), "-o", str(tmp_path / "o")]) == 2
+    write_video(tmp_path / "short.mp4", masks[:-2], 25, lossless=True)  # a mask video: count known only at its end
+    write_video(tmp_path / "clip.mp4", dirty, 25, lossless=True)
+    assert clean.main([str(tmp_path / "clip.mp4"), "--mask", str(tmp_path / "short.mp4"),
+                       "-o", str(tmp_path / "o2")]) == 2

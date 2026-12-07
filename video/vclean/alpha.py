@@ -24,6 +24,7 @@ nearly opaque pixels (alpha > alpha_max) are left to copying/inpainting.
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -46,7 +47,7 @@ class AlphaFit:
 
 def fit_alpha(frames: np.ndarray, masks: np.ndarray, background: np.ndarray, known: np.ndarray,
               static_frac: float = 0.9, min_samples: int = 8, min_spread: float = 8.0,
-              alpha_max: float = 0.7, max_rms: float = 6.0) -> AlphaFit | None:
+              alpha_max: float = 0.7, max_rms: float = 6.0, block: int = 16384) -> AlphaFit | None:
     """Fit I = a * B + c per overlay pixel.
 
     frames      the dirty frames (T,H,W,3)
@@ -56,50 +57,59 @@ def fit_alpha(frames: np.ndarray, masks: np.ndarray, background: np.ndarray, kno
     Only pixels inside the mask in >= static_frac of the frames are fitted (static overlay).
     A pixel is trusted if it has >= min_samples samples, the background under it varies
     (std >= min_spread grey levels), alpha <= alpha_max, and the line fits (rms <= max_rms).
-    Returns None if there is no static overlay.
+    Returns None if there is no static overlay. `block` bounds memory (pixels fitted at once).
     """
     static = masks.mean(0) >= static_frac
     if not static.any():
         return None
     rows, cols = np.nonzero(static)
-    i_obs = frames[:, rows, cols].astype(np.float32)        # (T, N, 3)
-    b_obs = background[:, rows, cols].astype(np.float32)    # (T, N, 3)
-    use = known[:, rows, cols] & masks[:, rows, cols]       # (T, N)
+    n_px = len(rows)
+    a, c = np.zeros(n_px, np.float32), np.zeros((n_px, 3), np.float32)
+    ok, rms = np.zeros(n_px, bool), np.zeros(n_px, np.float32)
+    # pixel blocks: the per-sample arrays are (T, block, 3) float32, not (T, all overlay pixels, 3)
+    for b0 in range(0, n_px, block):
+        r, k = rows[b0:b0 + block], cols[b0:b0 + block]
+        i_obs = frames[:, r, k].astype(np.float32)        # (T, N, 3)
+        b_obs = background[:, r, k].astype(np.float32)    # (T, N, 3)
+        use = known[:, r, k] & masks[:, r, k]             # (T, N)
 
-    a, c, rms = _fit(i_obs, b_obs, use)
-    # one robust pass: drop samples far off the line (bad copies, moving objects), refit
-    resid = np.abs(i_obs - (a[None, :, None] * b_obs + c[None])).mean(-1)
-    limit = np.maximum(3 * np.nanmedian(np.where(use, resid, np.nan), axis=0), 3.0)
-    use &= resid <= limit[None]
-    a, c, rms = _fit(i_obs, b_obs, use)
+        aa, cc, _ = _fit(i_obs, b_obs, use)
+        # one robust pass: drop samples far off the line (bad copies, moving objects), refit
+        resid = np.abs(i_obs - (aa[None, :, None] * b_obs + cc[None])).mean(-1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN = pixel without samples
+            limit = np.maximum(3 * np.nanmedian(np.where(use, resid, np.nan), axis=0), 3.0)
+        use &= resid <= limit[None]
+        aa, cc, rr = _fit(i_obs, b_obs, use)
 
-    n = use.sum(0)
-    w = use[..., None]
-    mean_b = (b_obs * w).sum(0) / np.maximum(n, 1)[:, None]
-    spread = np.sqrt((((b_obs - mean_b) ** 2) * w).sum(0).mean(-1) / np.maximum(n, 1))
-    ok = ((n >= min_samples) & (spread >= min_spread) & (a >= 1 - alpha_max) & (a <= 1.1)
-          & (rms <= max_rms) & np.isfinite(a))
+        n = use.sum(0)
+        w = use[..., None]
+        mean_b = (b_obs * w).sum(0) / np.maximum(n, 1)[:, None]
+        spread = np.sqrt((((b_obs - mean_b) ** 2) * w).sum(0).mean(-1) / np.maximum(n, 1))
+        ok[b0:b0 + block] = ((n >= min_samples) & (spread >= min_spread) & (aa >= 1 - alpha_max)
+                             & (aa <= 1.1) & (rr <= max_rms) & np.isfinite(aa))
+        a[b0:b0 + block], c[b0:b0 + block], rms[b0:b0 + block] = aa, cc, rr
     a = np.clip(a, 1e-3, 1.0)  # alpha < 0 is noise on pure background: treat as alpha = 0
     return AlphaFit(np.stack([rows, cols], 1), a, c, ok, rms)
 
 
-def invert_alpha(frames: np.ndarray, masks: np.ndarray, fit: AlphaFit) -> tuple[np.ndarray, np.ndarray]:
+def invert_alpha(frames: np.ndarray, masks: np.ndarray, fit: AlphaFit, out: np.ndarray | None = None,
+                 block: int = 16384) -> tuple[np.ndarray, np.ndarray]:
     """B_t = (I_t - c) / a at the trusted pixels, in every frame where they are masked.
 
+    Writes into `out` if given (else a copy of `frames`).
     Returns (frames with those pixels restored, bool map of restored pixels).
     """
-    out = frames.copy()
+    out = frames.copy() if out is None else out
     restored = np.zeros(masks.shape, bool)
     rows, cols = fit.pixels[fit.ok, 0], fit.pixels[fit.ok, 1]
-    if not len(rows):
-        return out, restored
     a, c = fit.a[fit.ok], fit.c[fit.ok]
-    i_obs = frames[:, rows, cols].astype(np.float32)
-    b = (i_obs - c[None]) / a[None, :, None]
-    sel = masks[:, rows, cols]  # (T, N)
-    t_idx, n_idx = np.nonzero(sel)
-    out[t_idx, rows[n_idx], cols[n_idx]] = np.clip(np.rint(b[t_idx, n_idx]), 0, 255).astype(np.uint8)
-    restored[t_idx, rows[n_idx], cols[n_idx]] = True
+    for b0 in range(0, len(rows), block):
+        r, k = rows[b0:b0 + block], cols[b0:b0 + block]
+        b = (frames[:, r, k].astype(np.float32) - c[None, b0:b0 + block]) / a[None, b0:b0 + block, None]
+        t_idx, n_idx = np.nonzero(masks[:, r, k])  # (T, N): frames where the pixel is masked
+        out[t_idx, r[n_idx], k[n_idx]] = np.clip(np.rint(b[t_idx, n_idx]), 0, 255).astype(np.uint8)
+        restored[t_idx, r[n_idx], k[n_idx]] = True
     return out, restored
 
 
