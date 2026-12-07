@@ -1,0 +1,10 @@
+numpy
+opencv-python
+av
+scikit-image
+torch
+torchvision
+lpips
+easyocr
+gradio
+tqdm

@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+data/
+outputs/
+checkpoints/
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.pth
+*.ckpt
+.env
