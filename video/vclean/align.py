@@ -17,6 +17,7 @@ downscaled frames (ORB at `work_side`, flow and scoring at 320/240 px, ECC at
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -44,7 +45,7 @@ class Aligner:
 
     def __init__(self, frames: np.ndarray, masks: np.ndarray | None = None,
                  n_features: int = 3000, ransac_px: float = 3.0, min_inliers: int = 15,
-                 work_side: int = 960, ecc_side: int = 480, min_correlation: float = 0.5,
+                 work_side: int = 960, ecc_side: int = 480, ecc_fine_side: int = 960, min_correlation: float = 0.5,
                  workers: int | None = None, steps: dict[int, np.ndarray | None] | None = None):
         self.frames = frames
         self.masks = masks
@@ -53,6 +54,7 @@ class Aligner:
         self.min_inliers = min_inliers
         self.work_side = work_side
         self.ecc_side = ecc_side
+        self.ecc_fine_side = ecc_fine_side
         self.min_correlation = min_correlation
         self.workers = workers or os.cpu_count() or 1
         self._features: dict[int, FrameFeatures] = {}
@@ -210,14 +212,23 @@ class Aligner:
         Plain ECC fits every pixel, so moving objects (people, cars) pull it off: on
         real footage it made a correct estimate worse (0.02 px -> 1.3 px). Each pass
         therefore first drops pixels that disagree under the current estimate.
+
+        Coarse to fine: the last pass runs at full resolution divided by a whole number,
+        at most `ecc_fine_side` (1080p -> 960, 720p -> 640): a fractional scale made ECC
+        converge slowly (720p at 960: 4x the time of 640).
+        ECC at 480 px is biased by ~0.02 px of its own resolution per step - 0.09 px at
+        1080p (3.00 px estimated as 2.92) - and steps are composed: 30 frames apart that
+        was 2.7 px, enough to reject every far neighbour when copying (now 0.1 px).
         """
         hgt, wid = self.frames.shape[1:3]
-        g_src, _, scale = self._resized(src, self.ecc_side)
-        g_dst, usable, _ = self._resized(dst, self.ecc_side)
-        size = (g_dst.shape[1], g_dst.shape[0])
+        fine = max(self.ecc_side, max(hgt, wid) // math.ceil(max(hgt, wid) / self.ecc_fine_side))
         criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 1e-5)
         refined = h
-        for _ in range(passes):
+        for p in range(passes):
+            side = fine if p == passes - 1 else self.ecc_side
+            g_src, _, scale = self._resized(src, side)
+            g_dst, usable, _ = self._resized(dst, side)
+            size = (g_dst.shape[1], g_dst.shape[0])
             hs = _scaled(refined, scale)
             warped = cv2.warpPerspective(g_src, hs, size, flags=cv2.INTER_LINEAR)
             inside = cv2.warpPerspective(np.ones_like(usable), hs, size, flags=cv2.INTER_NEAREST) > 0

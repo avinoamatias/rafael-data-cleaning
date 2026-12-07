@@ -63,6 +63,21 @@ def test_aligner_composes_far_pairs_accurately(scene):
     assert not part._features, "known steps must not be estimated again"
 
 
+def test_aligner_does_not_drift_at_hd_resolution():
+    # composed steps add up their errors: a 0.07 px bias per step at 720p was 1 px after 15
+    # frames, enough for copying to reject far neighbours (coarse ECC only, before the fine pass)
+    h, w, step, t_count = 720, 1280, 2, 16
+    rng = np.random.default_rng(0)
+    world = cv2.resize(rng.integers(0, 255, (h // 4, w // 3, 3), np.uint8), (w + step * t_count, h),
+                       interpolation=cv2.INTER_CUBIC)
+    frames = np.stack([world[:, step * t:step * t + w] for t in range(t_count)])
+    al = Aligner(frames)
+    ys, xs = np.mgrid[0:h:16, 0:w:16]
+    pts = np.stack([xs.ravel(), ys.ravel()], -1).astype(np.float32).reshape(-1, 1, 2)
+    moved = cv2.perspectiveTransform(pts, al.homography(t_count - 1, 0))
+    assert np.linalg.norm(moved - (pts + [(t_count - 1) * step, 0]), axis=-1).mean() < 0.3
+
+
 def test_aligner_splits_at_scene_cut(scene):
     clean, _, _ = scene
     other = np.random.default_rng(1).integers(0, 255, clean.shape, np.uint8)
