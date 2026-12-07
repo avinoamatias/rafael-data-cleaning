@@ -12,7 +12,7 @@ Examples
   python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --fill propainter
 
 Outputs: the cleaned video, and optionally the mask used and a confidence map
-(green = copied from other frames, red = invented by the fill stage).
+(orange = computed back exactly, green = copied from other frames, red = invented by the fill stage).
 """
 from __future__ import annotations
 
@@ -46,6 +46,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--method", choices=["temporal", "spatial"], default="temporal",
                    help="temporal: copy from other frames, then fill the rest (default). "
                         "spatial: fill everything (e.g. ProPainter alone, for comparison)")
+    p.add_argument("--no-alpha", action="store_true",
+                   help="do not undo semi-transparent overlays by alpha inversion (on by default with temporal)")
     p.add_argument("--fill", choices=FILLS, default="telea",
                    help="what invents the pixels no frame revealed: OpenCV telea/ns (CPU, fast) "
                         "or propainter (GPU). Default telea")
@@ -97,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
                                    chunk=args.propainter_chunk, extra_args=tuple(shlex.split(args.propainter_args)))
     try:
         restored, confidence, stats = restore(frames, masks, method=args.method, window=args.window,
-                                              fill=args.fill, propainter=propainter)
+                                              fill=args.fill, propainter=propainter, alpha=not args.no_alpha)
     except ProPainterNotFound as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

@@ -5,7 +5,10 @@ train models:
 
   1. temporal_fill  copy the hidden background from neighbouring frames in which
                     it is visible, after aligning them to this frame (camera motion).
-  2. fill           invent what no frame ever revealed: OpenCV inpainting (fast,
+  2. alpha          semi-transparent overlay: fit its opacity and colour from those
+                    copies and compute the background back from each frame's own
+                    pixels (alpha.py) - exact, and it sees moving things too.
+  3. fill           invent what no frame ever revealed: OpenCV inpainting (fast,
                     blurry on big holes) or ProPainter (GPU, video-aware; propainter.py).
 
 Every output pixel is labelled in a confidence map (see Confidence).
@@ -21,6 +24,7 @@ import cv2
 import numpy as np
 
 from .align import Aligner, warp_to
+from .alpha import fit_alpha, invert_alpha
 from .propainter import ProPainterOptions, find_propainter, propainter_fill
 
 FILLS = ("telea", "ns", "propainter")
@@ -28,7 +32,7 @@ FILLS = ("telea", "ns", "propainter")
 
 class Confidence(IntEnum):
     ORIGINAL = 0      # untouched input pixel
-    RESTORED = 1      # recovered exactly (alpha inversion of a semi-transparent overlay) - planned
+    RESTORED = 1      # computed back exactly (alpha inversion of a semi-transparent overlay)
     COPIED = 2        # real pixel copied from another frame
     HALLUCINATED = 3  # invented by an inpainting model
 
@@ -44,6 +48,7 @@ CONFIDENCE_COLOURS = {
 @dataclass
 class RestoreStats:
     masked_px: int = 0
+    restored_px: int = 0
     copied_px: int = 0
     hallucinated_px: int = 0
     seconds: dict = field(default_factory=dict)
@@ -52,7 +57,8 @@ class RestoreStats:
     def summary(self) -> str:
         total = max(self.masked_px, 1)
         timing = ", ".join(f"{k} {v:.1f}s" for k, v in self.seconds.items())
-        lines = [f"masked pixels: {self.masked_px:,} | copied from other frames: "
+        lines = [f"masked pixels: {self.masked_px:,} | restored (alpha): "
+                 f"{100 * self.restored_px / total:.1f}% | copied from other frames: "
                  f"{100 * self.copied_px / total:.1f}% | invented: "
                  f"{100 * self.hallucinated_px / total:.1f}% | {timing}"]
         return "\n".join(lines + [f"note: {n}" for n in self.notes])
@@ -183,12 +189,14 @@ def inpaint_spatial(frames: np.ndarray, masks: np.ndarray, radius: int = 5,
 
 
 def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", window: int = 30,
-            fill: str = "telea", propainter: ProPainterOptions | None = None,
+            fill: str = "telea", propainter: ProPainterOptions | None = None, alpha: bool = True,
             ) -> tuple[np.ndarray, np.ndarray, RestoreStats]:
     """Run the cascade.
 
     method: 'temporal' = copy from aligned frames, then `fill` the rest;
             'spatial'  = `fill` everything (e.g. ProPainter alone, as a baseline).
+    alpha:  with 'temporal', undo semi-transparent overlays where their opacity can
+            be fitted (pixels marked RESTORED; they replace copies there).
     fill:   'telea' / 'ns' (OpenCV) or 'propainter'. Pixels it fills are marked
             HALLUCINATED: ProPainter also propagates real pixels, but does not say which.
     Returns (restored frames, confidence map, stats).
@@ -213,10 +221,23 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
                                "(scene cut or blank frame): no copying across them")
         start = time.time()
         out, filled = temporal_fill(out, masks, aligner=aligner, window=window)
-        confidence[filled] = Confidence.COPIED
-        remaining &= ~filled
-        stats.copied_px = int(filled.sum())
         stats.seconds["temporal"] = time.time() - start
+        restored = np.zeros_like(masks)
+        if alpha and filled.any():
+            start = time.time()
+            fit = fit_alpha(frames, masks, out, filled)
+            if fit is not None and fit.ok.any():
+                inverted, restored = invert_alpha(frames, masks, fit)
+                out = np.where(restored[..., None], inverted, out)
+                stats.notes.append(f"semi-transparent overlay: opacity fitted at {int(fit.ok.sum()):,} pixels "
+                                   f"(median alpha {np.median(1 - fit.a[fit.ok]):.2f})")
+            stats.seconds["alpha"] = time.time() - start
+        copied = filled & ~restored
+        confidence[restored] = Confidence.RESTORED
+        confidence[copied] = Confidence.COPIED
+        remaining &= ~(filled | restored)
+        stats.restored_px = int(restored.sum())
+        stats.copied_px = int(copied.sum())
     elif method != "spatial":
         raise ValueError(f"unknown method {method!r}")
 

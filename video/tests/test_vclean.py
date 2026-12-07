@@ -90,6 +90,30 @@ def test_temporal_fill_handles_separate_overlays(scene):
         assert np.abs(out[box].astype(int) - clean[box].astype(int))[copied].mean() < 8
 
 
+def test_alpha_inversion_restores_semi_transparent_overlay(scene):
+    clean, _, masks = scene
+    # watermark with opacity 0.3..0.6 across the box and a colour, blended into every frame
+    alpha = np.zeros((H, W), np.float32)
+    alpha[BOX] = np.linspace(0.3, 0.6, BOX[1].stop - BOX[1].start)[None, :]
+    colour = np.array([40, 200, 230], np.float32)
+    dirty = np.rint(alpha[None, ..., None] * colour + (1 - alpha[None, ..., None]) * clean).astype(np.uint8)
+
+    out, conf, stats = restore(dirty, masks, window=12)
+    restored = conf == Confidence.RESTORED
+    assert restored[masks].mean() > 0.9, stats.summary()
+    err = np.abs(out.astype(int) - clean.astype(int))[masks].mean()
+    copy_only, _, _ = restore(dirty, masks, window=12, alpha=False)
+    err_copy = np.abs(copy_only.astype(int) - clean.astype(int))[masks].mean()
+    assert err < 2.0 and err < err_copy, f"alpha {err:.2f} vs copy only {err_copy:.2f}"
+    assert (out[~masks] == dirty[~masks]).all()
+
+
+def test_alpha_inversion_ignores_opaque_overlay(scene):
+    _, dirty, masks = scene  # black box: nothing to compute back
+    _, conf, _ = restore(dirty, masks, window=12)
+    assert not (conf == Confidence.RESTORED).any()
+
+
 def test_spatial_only_marks_everything_invented(scene):
     _, dirty, masks = scene
     _, conf, _ = restore(dirty, masks, method="spatial")

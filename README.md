@@ -40,7 +40,8 @@ Cascade – each stage only handles what the previous one left behind:
 | `align.py` | camera motion between any two frames: consecutive steps estimated once in parallel (ORB / optical flow, robust ECC refinement), far pairs composed; scene cuts split the clip |
 | `detect.py` | frames → overlay score (screen-fixed vs world-fixed motion test) → mask |
 | `mask.py` | score → clean, dilated, temporally stable binary mask |
-| `restore.py` | frames + mask → clean frames + confidence map (copy from frames, then fill the rest) |
+| `restore.py` | frames + mask → clean frames + confidence map (copy from frames, alpha inversion, then fill the rest) |
+| `alpha.py` | semi-transparent overlay: fits opacity + colour per pixel from the copied background, computes the background back from each frame's own pixels |
 | `propainter.py` | runs an external ProPainter clone on what copying left (pads/downscales, chunks long clips) |
 | `../clean.py` | CLI: `python video/clean.py dirty.mp4 --mask masks/ -o clean.mp4 --save-confidence conf.mp4` |
 
