@@ -82,13 +82,6 @@ def _offsets(window: int):
         yield -d
 
 
-def _bbox(mask: np.ndarray, pad: int) -> tuple[int, int, int, int]:
-    ys, xs = np.nonzero(mask)
-    h, w = mask.shape
-    return (max(int(xs.min()) - pad, 0), max(int(ys.min()) - pad, 0),
-            min(int(xs.max()) + pad + 1, w), min(int(ys.max()) + pad + 1, h))
-
-
 def temporal_fill(frames: np.ndarray, masks: np.ndarray, aligner: Aligner | None = None,
                   window: int = 30, votes: int = 5, ring_px: int = 8, ring_tol: float = 12.0,
                   min_ring_px: int = 30, out: np.ndarray | None = None,
@@ -114,30 +107,43 @@ def temporal_fill(frames: np.ndarray, masks: np.ndarray, aligner: Aligner | None
     ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_px + 1, 2 * ring_px + 1))
 
     for t in range(len(frames)) if targets is None else targets:
-        if not masks[t].any():
-            continue
-        # holes closer than about two rings (e.g. letters of one caption) are one region
-        n, labels = cv2.connectedComponents((cv2.dilate(masks[t].astype(np.uint8), ring_kernel) > 0).astype(np.uint8))
-        for k in range(1, n):
-            region = masks[t] & (labels == k)
-            if region.any():
-                _fill_region(frames, masks, usable, aligner, t, region, out, filled, window, votes,
-                             ring_kernel, ring_px, ring_tol, min_ring_px)
+        if masks[t].any():
+            _fill_frame(frames, masks, usable, aligner, t, out, filled, window, votes,
+                        ring_kernel, ring_tol, min_ring_px)
     return out, filled
 
 
-def _fill_region(frames, masks, usable, aligner, t, region, out, filled, window, votes,
-                 ring_kernel, ring_px, ring_tol, min_ring_px) -> None:
-    """temporal_fill for one connected region of frame t's mask (writes into out / filled)."""
-    x0, y0, x1, y1 = _bbox(region, ring_px + 2)
-    hole = region[y0:y1, x0:x1]
-    crop_shape = hole.shape
-    target = frames[t, y0:y1, x0:x1].astype(np.float32)
-    ring = (cv2.dilate(hole.astype(np.uint8), ring_kernel) > 0) & ~masks[t, y0:y1, x0:x1]
+def _fill_frame(frames, masks, usable, aligner, t, out, filled, window, votes,
+                ring_kernel, ring_tol, min_ring_px) -> None:
+    """temporal_fill for frame t (writes into out / filled).
 
-    # samples[k] holds each pixel's k-th accepted sample: at most `votes` per pixel are kept
-    samples = np.full((votes, *crop_shape, 3), np.nan, np.float32)
-    count = np.zeros(crop_shape, np.int32)
+    Each region (holes closer than about two rings, e.g. the letters of one caption) decides
+    on its own whether to trust a neighbour, by its own ring, and stops once all its pixels
+    have `votes` samples. All regions are checked against a neighbour together: one warp of
+    the neighbour, and per-region counts over flat pixel lists. A tiled watermark has dozens
+    of regions; checking them one by one cost most of the time.
+    """
+    hole = masks[t]
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        (cv2.dilate(hole.astype(np.uint8), ring_kernel) > 0).astype(np.uint8))
+    # one crop around all regions
+    x0, y0 = int(stats[1:, cv2.CC_STAT_LEFT].min()), int(stats[1:, cv2.CC_STAT_TOP].min())
+    x1 = int((stats[1:, cv2.CC_STAT_LEFT] + stats[1:, cv2.CC_STAT_WIDTH]).max())
+    y1 = int((stats[1:, cv2.CC_STAT_TOP] + stats[1:, cv2.CC_STAT_HEIGHT]).max())
+    shape = (y1 - y0, x1 - x0)
+    labels, hole = labels[y0:y1, x0:x1], hole[y0:y1, x0:x1]
+    # a region = the hole pixels of one component; its ring = the rest of the component
+    # (the component is exactly the hole region grown by the ring kernel)
+    hpix = np.flatnonzero(hole)  # flat indices into the crop
+    hlab = labels.ravel()[hpix]
+    rpix = np.flatnonzero((labels > 0) & ~hole)
+    rlab = labels.ravel()[rpix]
+    ref_ring = frames[t, y0:y1, x0:x1].reshape(-1, 3)[rpix].astype(np.float32)
+
+    count = np.zeros(len(hpix), np.int32)
+    # samples[k, i]: the k-th accepted sample of hole pixel i (at most `votes` are kept)
+    samples = np.full((votes, len(hpix), 3), np.nan, np.float32)
+    pending = np.arange(len(hpix))  # hole pixels with fewer than `votes` samples
     for d in _offsets(window):
         s = t + d
         if not 0 <= s < len(frames):
@@ -146,38 +152,51 @@ def _fill_region(frames, masks, usable, aligner, t, region, out, filled, window,
         if h is None:
             continue
         # usable = inside the neighbour's frame and not overlay there
-        valid = warp_to(usable[s], h, crop_shape, (x0, y0), nearest=True) > 0
-        use = valid & hole & (count < votes)
-        if not use.any():
-            continue  # this neighbour hides the same pixels (e.g. camera did not move), or all have votes
-        check = ring & valid
-        if np.count_nonzero(check) < min_ring_px:
-            continue  # cannot verify this neighbour here: do not trust it
-        warped = warp_to(frames[s], h, crop_shape, (x0, y0))
-        on_ring, ref = warped[check].astype(np.float32), target[check]
-        # exposure may differ between frames: match per-channel gain on the ring
-        gain = np.clip((ref.mean(0) + 1) / (on_ring.mean(0) + 1), 0.8, 1.25)
-        err = np.median(np.abs(on_ring * gain - ref).mean(-1))
-        if err > ring_tol:
+        valid = warp_to(usable[s], h, shape, (x0, y0), nearest=True).ravel() > 0
+        use = pending[valid[hpix[pending]]]
+        has_use = np.bincount(hlab[use], minlength=n) > 0
+        if not has_use.any():
+            continue  # this neighbour hides the same pixels (e.g. camera did not move)
+        ring = np.flatnonzero(has_use[rlab])
+        ring = ring[valid[rpix[ring]]]
+        # a region that cannot be verified here (too little of its ring visible) does not trust it
+        k = np.bincount(rlab[ring], minlength=n)
+        checkable = has_use & (k >= min_ring_px)
+        if not checkable.any():
             continue
+        ring = ring[checkable[rlab[ring]]]
+        warped = warp_to(frames[s], h, shape, (x0, y0)).reshape(-1, 3)
+        on_ring, ref, lab = warped[rpix[ring]].astype(np.float32), ref_ring[ring], rlab[ring]
+        # exposure may differ between frames: match per-channel gain on each region's ring
+        kk = np.maximum(k, 1)[:, None]
+        mean_on = np.stack([np.bincount(lab, on_ring[:, c], n) for c in range(3)], 1) / kk
+        mean_ref = np.stack([np.bincount(lab, ref[:, c], n) for c in range(3)], 1) / kk
+        gain = np.clip((mean_ref + 1) / (mean_on + 1), 0.8, 1.25).astype(np.float32)
+        err = np.abs(on_ring * gain[lab] - ref).mean(-1)
+        # median error on the ring <= ring_tol, as a count: more than half of it within ring_tol
+        within = np.bincount(lab, err <= ring_tol, n)
+        accept = checkable & (2 * within > k)
 
-        ys, xs = np.nonzero(use)
-        samples[count[ys, xs], ys, xs] = warped[ys, xs].astype(np.float32) * gain
-        count += use
-        if (count[hole] >= votes).all():
+        use = use[accept[hlab[use]]]
+        if not len(use):
+            continue
+        samples[count[use], use] = warped[hpix[use]].astype(np.float32) * gain[hlab[use]]
+        count[use] += 1
+        pending = pending[count[pending] < votes]
+        if not len(pending):
             break
 
-    got = hole & (count > 0)
+    got = count > 0
     if not got.any():
         return
     # median of each pixel's samples (count of them, 1..votes): NaNs sort last
-    ranked = np.sort(samples[:, got], axis=0)  # (votes, n, 3)
-    n = count[got]
-    idx = np.arange(len(n))
-    median = (ranked[(n - 1) // 2, idx] + ranked[n // 2, idx]) / 2
-    crop = out[t, y0:y1, x0:x1]
-    crop[got] = np.clip(np.rint(median), 0, 255).astype(np.uint8)
-    filled[t, y0:y1, x0:x1] |= got
+    ranked = np.sort(samples[:, got], axis=0)  # (votes, m, 3)
+    c = count[got]
+    idx = np.arange(len(c))
+    median = (ranked[(c - 1) // 2, idx] + ranked[c // 2, idx]) / 2
+    ys, xs = np.divmod(hpix[got], shape[1])
+    out[t, ys + y0, xs + x0] = np.clip(np.rint(median), 0, 255).astype(np.uint8)
+    filled[t, ys + y0, xs + x0] = True
 
 
 def inpaint_spatial(frames: np.ndarray, masks: np.ndarray, radius: int = 5,
