@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Run the six videos of the dirtying team with the images team's fixer as the fill stage
+# (task 6 in video/STATUS.md), next to what we do today, and score them with the team's
+# video evaluator. Run from the repo root, with dirty-images cloned next to it.
+#
+#   video/scripts/run_fixer_compare.sh               # all versions, then the evaluator
+#   VERSIONS="telea fixer" video/scripts/run_fixer_compare.sh
+#   MASK_REPAIR_BACKEND=opencv video/scripts/run_fixer_compare.sh   # quick check, no weights
+#
+# Versions (every one with the true mask, --lossless):
+#   telea          copy from other frames + compute back, then OpenCV for the rest (as today)
+#   fixer          the same, then the images team's fixer for the rest (--inpainter)
+#   fixer_only     the fixer alone on every frame (--method spatial), as a baseline
+#   fixer_noalpha  watermark only: copy, then the fixer (it computes the watermark back itself)
+#
+# Writes outputs/fixer/<version>/<category>/<camera>/{cleaned.mp4,conf.npy,log.txt}, a line per
+# run in outputs/fixer/summary.tsv, and the evaluator's report to outputs/fixer/eval/report.md.
+set -euo pipefail
+
+DIRTY=${DIRTY:-../dirty-images}
+OUT=${OUT:-outputs/fixer}
+PY=${PY:-.venv/bin/python}
+VERSIONS=${VERSIONS:-"telea fixer fixer_only fixer_noalpha"}
+CATEGORIES=${CATEGORIES:-"text big watermark"}
+CAMERAS=${CAMERAS:-"static moving"}
+export MASK_REPAIR_BACKEND=${MASK_REPAIR_BACKEND:-lama}
+declare -A CLASS=([big]=Opaque [text]=Text [watermark]=Watermark)
+
+mkdir -p "$OUT"
+[ -f "$OUT/summary.tsv" ] || printf 'version\tcategory\tcamera\tseconds\tsummary\tfixer\n' > "$OUT/summary.tsv"
+
+for version in $VERSIONS; do
+  for cam in $CAMERAS; do
+    for cat in $CATEGORIES; do
+      [ "$version" = fixer_noalpha ] && [ "$cat" != watermark ] && continue
+      src=$DIRTY/videos/$cat/$cam
+      dst=$OUT/$version/$cat/$cam
+      [ -f "$dst/cleaned.mp4" ] && { echo "skip $version $cat/$cam (done)"; continue; }
+      mkdir -p "$dst"
+      args=("$src/dirty.mp4" --mask "$src/mask.png" -o "$dst/cleaned.mp4" --lossless
+            --save-confidence-raw "$dst/conf.npy")
+      case $version in
+        telea)         ;;
+        fixer)         args+=(--inpainter "vclean.mask_repair_fill:${CLASS[$cat]}") ;;
+        fixer_only)    args+=(--method spatial --inpainter "vclean.mask_repair_fill:${CLASS[$cat]}") ;;
+        fixer_noalpha) args+=(--no-alpha --inpainter "vclean.mask_repair_fill:${CLASS[$cat]}") ;;
+        *) echo "unknown version $version" >&2; exit 2 ;;
+      esac
+      echo "== $version $cat/$cam"
+      start=$(date +%s)
+      "$PY" video/clean.py "${args[@]}" 2>&1 | grep -v Warning | tee "$dst/log.txt"
+      secs=$(( $(date +%s) - start ))
+      line=$(grep '^masked pixels' "$dst/log.txt" | head -1 | cut -d'|' -f2-4 | tr -s ' ')
+      fixer=$(grep "images team's fixer" "$dst/log.txt" | sed 's/^note: //' | head -1 || true)
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$version" "$cat" "$cam" "$secs" "$line" "$fixer" >> "$OUT/summary.tsv"
+    done
+  done
+done
+
+# score: the dirtying team's video evaluator, unchanged
+methods=()
+for version in $VERSIONS; do methods+=(--method "name=$version,cleaned=$(realpath "$OUT/$version")"); done
+py=$(cd "$(dirname "$PY")" && pwd)/$(basename "$PY")  # absolute, without leaving the venv
+out=$(realpath "$OUT")
+(cd "$DIRTY" && "$py" evaluate_video.py --videos videos --baselines "${methods[@]}" \
+    --categories "$(echo $CATEGORIES | tr ' ' ,)" --out "$out/eval")
+echo "report: $OUT/eval/report.md"
