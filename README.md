@@ -87,5 +87,6 @@ These are estimates from ProPainter's memory table, not yet measured on the T4.
 Out of memory → lower `--propainter-max-pixels` or `--propainter-chunk`, or pass
 `--propainter-args "--neighbor_length 6 --subvideo_length 50"`.
 `--method spatial --fill propainter` runs ProPainter alone (no copying first), as a baseline.
-`video/scripts/t4_propainter.sh` runs the six test videos this way on the T4, records time and peak
-GPU memory, and scores the output with the dirtying team's `evaluate.py` (header of the script).
+`video/scripts/t4_propainter.sh` runs the moving-camera test videos this way on a GPU (`CAMERAS="static moving"`
+for all six), records time and peak GPU memory, and scores the output with the dirtying team's
+`evaluate_video.py` (header of the script). On a GPU with 8 GB or less: `EXTRA="--propainter-chunk 50"`.
