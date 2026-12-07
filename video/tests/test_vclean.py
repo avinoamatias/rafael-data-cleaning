@@ -281,6 +281,7 @@ def _fixer_available() -> bool:
 def test_images_team_fixer_as_the_fill_stage(monkeypatch):
     from vclean import mask_repair_fill
     monkeypatch.setenv("MASK_REPAIR_BACKEND", "opencv")  # no weights needed
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)  # write nothing into the images team's repo
     rng = np.random.default_rng(0)
     still = np.repeat(cv2.GaussianBlur(rng.integers(0, 255, (1, H, W, 3), np.uint8)[0], (0, 0), 3)[None],
                       T, axis=0)

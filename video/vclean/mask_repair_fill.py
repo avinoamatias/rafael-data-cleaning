@@ -2,7 +2,7 @@
 
 The fixer is `mask_repair/` in the dirtying team's repo (aviadhadad1234-hash/dirty-images),
 expected cloned next to this repo (../dirty-images; else set DIRTY_IMAGES_DIR). It is not
-ours: this module only adapts its interface to ours.
+ours: this module only adapts its interface to ours, and writes nothing into that repo.
 
   theirs:  ImageRepairPipeline(backend).repair(frame BGR, class map)   0 clean, 1 opaque,
            2 text, 3 watermark (a watermark is computed back by the fixer itself, from the
@@ -56,8 +56,12 @@ def pipeline():
         root = str(dirty_images_dir())
         if root not in sys.path:
             sys.path.insert(0, root)
-        from mask_repair.fast_backends import make_backend
-        from mask_repair.repair_pipeline import ImageRepairPipeline, RepairConfig
+        write_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # no __pycache__ in their repo
+        try:
+            from mask_repair.fast_backends import make_backend
+            from mask_repair.repair_pipeline import ImageRepairPipeline, RepairConfig
+        finally:
+            sys.dont_write_bytecode = write_bytecode
 
         backend, device, fit = key
         _pipelines[key] = ImageRepairPipeline(make_backend(backend, device=device), RepairConfig.for_masks(fit))
