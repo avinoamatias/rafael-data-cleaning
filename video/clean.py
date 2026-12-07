@@ -70,8 +70,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="fill remaining pixels with the images team's fixer (default), OpenCV telea/ns "
                         "for comparisons, or ProPainter (GPU)")
     p.add_argument("--category", choices=CLASS_FOR_CATEGORY,
-                   help="overlay type for the team fixer. Inferred from <category>/<static|moving>/; "
-                        "unlabelled input defaults to big (opaque).")
+                   help="overlay type for the team fixer: text, big (blocks, opaque marks) or watermark. "
+                        "Read from the dirtying team's <category>/<static|moving>/ folders; needed otherwise")
     p.add_argument("--inpainter", help="fill with a single-image model instead of --fill: module:name or "
                                        "path/file.py:name, (frame BGR uint8, mask 0/255) -> frame; a class is "
                                        "instantiated without arguments")
@@ -97,11 +97,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lossless", action="store_true", help="lossless H.264 output (for evaluation)")
     args = p.parse_args(argv)
     category = args.category or clip_category(args.input)
-    if args.fill == "team" and not args.inpainter:
-        print(f"single-image fill: images team's fixer, category={category}")
     if args.inpainter and args.fill == "propainter":
         print("error: --inpainter replaces --fill: give one of them", file=sys.stderr)
         return 2
+    if args.fill == "team" and not args.inpainter:
+        if category is None:
+            print("error: the images team's fixer needs the type of dirt: --category text|big|watermark "
+                  "(or --fill telea/propainter)", file=sys.stderr)
+            return 2
+        print(f"single-image fill: images team's fixer, category={category}")
+        args.inpainter = f"vclean.mask_repair_fill:{CLASS_FOR_CATEGORY[category]}"
     if args.fill == "propainter":
         try:
             find_propainter(args.propainter_dir)  # before any slow work
@@ -114,7 +119,11 @@ def main(argv: list[str] | None = None) -> int:
                                    fp16=not args.propainter_fp32, max_pixels=args.propainter_max_pixels,
                                    chunk=args.propainter_chunk, extra_args=tuple(shlex.split(args.propainter_args)))
     detector = load_detector(args.detector) if args.detector and not args.mask else None
-    inpainter = load_inpainter(args.inpainter) if args.inpainter else None  # loads the model now
+    try:
+        inpainter = load_inpainter(args.inpainter) if args.inpainter else None  # loads the model now
+    except (FileNotFoundError, ModuleNotFoundError) as e:  # before any slow work
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     with ExitStack() as files:
         reader = files.enter_context(FrameReader(args.input, args.max_frames))
         h, w = reader.size
@@ -176,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
                                                       alpha=not args.no_alpha, first_frame=chunk.first,
                                                       targets=range(chunk.keep.start, chunk.keep.stop),
                                                       aligner=aligner, inpainter=inpainter, category=category)
-            except (ProPainterNotFound, FileNotFoundError, ModuleNotFoundError) as e:
+            except ProPainterNotFound as e:
                 print(f"error: {e}", file=sys.stderr)
                 return 2
             if args.method == "temporal":

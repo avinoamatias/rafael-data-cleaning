@@ -109,10 +109,11 @@ class Watermark(_Fixer):
     CLASS_VALUE = 3
 
 
-def clip_category(path: str | Path) -> str:
-    """Use the team's <category>/<camera>/ layout; unlabelled binary masks use opaque fill."""
+def clip_category(path: str | Path) -> str | None:
+    """The type of dirt from the dirtying team's <category>/<static|moving>/ layout, else None:
+    a guess would silently send a watermark to the fixer as a block (no computing back)."""
     clip = Path(path)
     for parent in (clip, *clip.parents):
         if parent.name in ("moving", "static") and parent.parent.name in CLASS_FOR_CATEGORY:
             return parent.parent.name
-    return "big"
+    return None

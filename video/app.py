@@ -142,6 +142,8 @@ def build_ui():
     def run(video, mask_file, editor, copy, alpha, fill, max_frames, category, progress=gr.Progress()):
         if not video:
             raise gr.Error("Upload a video first.")
+        if fills[fill] == "team" and not category:
+            raise gr.Error("Choose the overlay type: the images team's fixer needs it.")
         mask = mask_file or painted_mask(editor)
         progress(0.1, desc="cleaning...")
         try:
@@ -158,7 +160,7 @@ def build_ui():
             with gr.Column():
                 video = gr.Video(label="Dirty video", sources=["upload"])
                 category = gr.Radio([("Block or opaque mark", "big"), ("Text", "text"), ("Watermark", "watermark")],
-                                    value="big", label="Overlay type")
+                                    value=None, label="Overlay type (for the images team's fixer)")
                 with gr.Tab("Mask: detect"):
                     gr.Markdown("Used when no mask is uploaded or painted in the other tabs: the overlay is "
                                 "found because it stays put on the screen while the scene moves. Needs camera "

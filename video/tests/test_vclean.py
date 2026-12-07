@@ -278,7 +278,7 @@ def _fixer_available() -> bool:
 
 
 @pytest.mark.parametrize("folder,override,value", [("big", None, 1), ("text", None, 2),
-                                                   ("text", "watermark", 3), ("unknown", None, 1)])
+                                                   ("text", "watermark", 3), ("unknown", None, None)])
 def test_default_cli_routes_spatial_fill_to_team(tmp_path, monkeypatch, folder, override, value):
     from vclean import mask_repair_fill
 
@@ -300,6 +300,9 @@ def test_default_cli_routes_spatial_fill_to_team(tmp_path, monkeypatch, folder, 
     args = [str(src), "--mask", str(msk), "--mask-dilate", "0", "--method", "spatial", "-o", str(out)]
     if override:
         args.extend(["--category", override])
+    if value is None:  # no type in the folders and none given: an error, not a guess
+        assert clean.main(args) == 2 and not calls
+        return
     assert clean.main(args) == 0
     assert len(calls) == 1  # identical frames reuse the team's first fill
     np.testing.assert_array_equal(calls[0], masks[0] * value)

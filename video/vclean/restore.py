@@ -215,7 +215,7 @@ def inpaint_spatial(frames: np.ndarray, masks: np.ndarray, radius: int = 5,
 def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", window: int = 30,
             fill: str = "team", propainter: ProPainterOptions | None = None, alpha: bool = True,
             targets: range | None = None, first_frame: int = 0,
-            aligner: Aligner | None = None, inpainter: FrameInpainter | None = None, category: str = "big",
+            aligner: Aligner | None = None, inpainter: FrameInpainter | None = None, category: str | None = None,
             ) -> tuple[np.ndarray, np.ndarray, RestoreStats]:
     """Run the cascade.
 
@@ -237,7 +237,7 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
     """
     if fill not in FILLS:
         raise ValueError(f"unknown fill {fill!r}, expected one of {FILLS}")
-    if fill == "team" and inpainter is None and category not in CLASS_FOR_CATEGORY:
+    if fill == "team" and inpainter is None and category not in (None, *CLASS_FOR_CATEGORY):
         raise ValueError(f"unknown overlay category {category!r}, expected one of {tuple(CLASS_FOR_CATEGORY)}")
     if fill == "propainter":
         if inpainter is not None:
@@ -286,6 +286,8 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
     if hole.any():
         start = time.time()
         if fill == "team" and inpainter is None:
+            if category is None:
+                raise ValueError("fill='team' needs the type of dirt: category='text', 'big' or 'watermark'")
             inpainter = load_inpainter(f"{__package__}.mask_repair_fill:{CLASS_FOR_CATEGORY[category]}")
         stage = "inpainter" if inpainter is not None else fill
         if inpainter is not None:
