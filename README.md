@@ -50,6 +50,8 @@ Cascade – each stage only handles what the previous one left behind:
 
 Tests: `python -m pytest video/tests` (tiny in-memory arrays, no data files).
 
+Status, results on the dirtying team's videos and the to-do list: [`video/STATUS.md`](video/STATUS.md).
+
 ## Setup
 ```bash
 cd video
