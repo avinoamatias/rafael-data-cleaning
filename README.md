@@ -40,7 +40,8 @@ Cascade – each stage only handles what the previous one left behind:
 | `align.py` | camera motion between any two frames: consecutive steps estimated once in parallel (ORB / optical flow, robust ECC refinement), far pairs composed; scene cuts split the clip |
 | `detect.py` | frames → overlay score (screen-fixed vs world-fixed motion test) → mask |
 | `mask.py` | score → clean, dilated, temporally stable binary mask |
-| `restore.py` | frames + mask → clean frames + confidence map (copy from frames, then inpaint) |
+| `restore.py` | frames + mask → clean frames + confidence map (copy from frames, then fill the rest) |
+| `propainter.py` | runs an external ProPainter clone on what copying left (pads/downscales, chunks long clips) |
 | `../clean.py` | CLI: `python video/clean.py dirty.mp4 --mask masks/ -o clean.mp4 --save-confidence conf.mp4` |
 
 Tests: `python -m pytest video/tests` (tiny in-memory arrays, no data files).
@@ -50,3 +51,19 @@ Tests: `python -m pytest video/tests` (tiny in-memory arrays, no data files).
 cd video
 pip install -r requirements.txt
 ```
+
+### ProPainter (optional, GPU) – `--fill propainter`
+ProPainter is licensed for **non-commercial use only** (NTU S-Lab License 1.0), so its code
+is not in this repo. On the GPU machine:
+```bash
+git clone https://github.com/sczhou/ProPainter
+pip install -r ProPainter/requirements.txt
+export PROPAINTER_DIR=$PWD/ProPainter
+python video/clean.py dirty.mp4 --mask masks/ -o clean.mp4 --fill propainter
+```
+Weights (~200 MB) download on the first run. Defaults are set for our 16 GB Tesla T4: fp16,
+frames over 400k pixels (e.g. 1280×720 → 840×472) processed downscaled, 100 frames per run.
+These are estimates from ProPainter's memory table, not yet measured on the T4.
+Out of memory → lower `--propainter-max-pixels` or `--propainter-chunk`, or pass
+`--propainter-args "--neighbor_length 6 --subvideo_length 50"`.
+`--method spatial --fill propainter` runs ProPainter alone (no copying first), as a baseline.

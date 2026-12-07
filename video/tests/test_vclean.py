@@ -5,6 +5,7 @@ stays fixed on screen - the simplest case the pipeline must get right.
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vclean.align import Aligner  # noqa: E402
 from vclean.detect import detect_overlays  # noqa: E402
 from vclean.mask import clean_mask, fill_holes, temporal_smooth  # noqa: E402
+from vclean.propainter import ProPainterNotFound, from_process, process_size, to_process  # noqa: E402
 from vclean.restore import Confidence, restore  # noqa: E402
 from vclean.videoio import read_masks, read_video, write_masks, write_video  # noqa: E402
 
@@ -118,3 +120,35 @@ def test_video_and_mask_roundtrip(tmp_path, scene):
     assert (read_masks(tmp_path / "m", T, (H, W)) == masks).all()
     cv2.imwrite(str(tmp_path / "one.png"), masks[0].astype(np.uint8) * 255)
     assert read_masks(tmp_path / "one.png", T, (H, W)).shape == (T, H, W)
+
+
+def test_propainter_sizes_pad_small_and_shrink_large_frames():
+    assert process_size(130, 97, 450_000) == (136, 128, False)  # padded: multiples of 8, >= 128
+    w, h, scaled = process_size(1280, 720, 450_000)
+    assert scaled and w % 8 == 0 and h % 8 == 0 and w * h <= 450_000
+    frame = np.random.default_rng(0).integers(0, 255, (97, 130, 3), np.uint8)
+    mask = np.zeros((97, 130), bool)
+    mask[50, 10:100] = True  # 1-px stroke
+    f, m = to_process(frame, mask, process_size(130, 97, 450_000))
+    assert f.shape == (128, 136, 3) and (from_process(f, 130, 97, False) == frame).all()
+    _, m_small = to_process(frame, mask, (64, 48, True))
+    assert m_small.any(), "a thin stroke must survive shrinking the mask"
+
+
+def test_propainter_missing_fails_fast(scene, monkeypatch):
+    _, dirty, masks = scene
+    monkeypatch.delenv("PROPAINTER_DIR", raising=False)
+    with pytest.raises(ProPainterNotFound):
+        restore(dirty, masks, fill="propainter")
+
+
+@pytest.mark.skipif(not os.environ.get("PROPAINTER_DIR"), reason="set PROPAINTER_DIR to run ProPainter")
+def test_propainter_fills_only_the_hole(scene):
+    clean, dirty, masks = scene
+    out, conf, _ = restore(dirty, masks, method="spatial", fill="propainter")
+    assert (out[~masks] == dirty[~masks]).all(), "pixels outside the mask must be untouched"
+    assert (conf[masks] == Confidence.HALLUCINATED).all()
+    telea, _, _ = restore(dirty, masks, method="spatial", fill="telea")
+    err = np.abs(out.astype(int) - clean.astype(int))[masks].mean()
+    err_telea = np.abs(telea.astype(int) - clean.astype(int))[masks].mean()
+    assert err < err_telea, f"ProPainter {err:.1f} vs OpenCV {err_telea:.1f} mean abs error in the hole"

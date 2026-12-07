@@ -8,12 +8,16 @@ Examples
   # detect the overlay automatically (needs camera motion)
   python clean.py dirty.mp4 -o out/clean.mp4 --save-mask out/masks
 
+  # fill what no frame revealed with ProPainter (GPU; needs PROPAINTER_DIR, see vclean/propainter.py)
+  python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --fill propainter
+
 Outputs: the cleaned video, and optionally the mask used and a confidence map
-(green = copied from other frames, red = invented by inpainting).
+(green = copied from other frames, red = invented by the fill stage).
 """
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -24,7 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vclean.detect import detect_overlays  # noqa: E402
 from vclean.mask import dilate_masks  # noqa: E402
-from vclean.restore import restore, visualise_confidence  # noqa: E402
+from vclean.propainter import ProPainterNotFound, ProPainterOptions, find_propainter  # noqa: E402
+from vclean.restore import FILLS, restore, visualise_confidence  # noqa: E402
 from vclean.videoio import read_masks, read_video, write_masks, write_video  # noqa: E402
 
 
@@ -39,7 +44,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--detect-window", type=int, default=None,
                    help="detect per block of N frames (overlays that move now and then). Default: whole clip")
     p.add_argument("--method", choices=["temporal", "spatial"], default="temporal",
-                   help="temporal: copy from other frames, then inpaint the rest (default). spatial: inpaint only")
+                   help="temporal: copy from other frames, then fill the rest (default). "
+                        "spatial: fill everything (e.g. ProPainter alone, for comparison)")
+    p.add_argument("--fill", choices=FILLS, default="telea",
+                   help="what invents the pixels no frame revealed: OpenCV telea/ns (CPU, fast) "
+                        "or propainter (GPU). Default telea")
+    pp = p.add_argument_group("ProPainter (--fill propainter)")
+    pp.add_argument("--propainter-dir", help="clone of github.com/sczhou/ProPainter (default: $PROPAINTER_DIR)")
+    pp.add_argument("--propainter-python", help="python with ProPainter's requirements (default: $PROPAINTER_PYTHON or this one)")
+    pp.add_argument("--propainter-max-pixels", type=int, default=ProPainterOptions.max_pixels,
+                    help="process larger frames downscaled to fit GPU memory "
+                         f"(default {ProPainterOptions.max_pixels:,}: a 16 GB T4)")
+    pp.add_argument("--propainter-chunk", type=int, default=ProPainterOptions.chunk,
+                    help=f"frames per ProPainter run (default {ProPainterOptions.chunk})")
+    pp.add_argument("--propainter-fp32", action="store_true", help="full precision (twice the memory)")
+    pp.add_argument("--propainter-args", default="",
+                    help='extra arguments for inference_propainter.py, e.g. "--neighbor_length 6"')
     p.add_argument("--window", type=int, default=30, help="how many frames back/forward to search (default 30)")
     p.add_argument("--max-frames", type=int, default=None, help="process only the first N frames")
     p.add_argument("--save-mask", help="folder to write the mask used (PNG per frame)")
@@ -47,6 +67,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--save-confidence-raw", help=".npy file with the raw confidence codes (T,H,W uint8)")
     p.add_argument("--lossless", action="store_true", help="lossless H.264 output (for evaluation)")
     args = p.parse_args(argv)
+    if args.fill == "propainter":
+        try:
+            find_propainter(args.propainter_dir)  # before any slow work
+        except ProPainterNotFound as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
 
     start = time.time()
     frames, fps = read_video(args.input, args.max_frames)
@@ -65,7 +91,15 @@ def main(argv: list[str] | None = None) -> int:
             print("warning: no camera motion found, so automatic detection has no evidence. "
                   "Pass --mask.", file=sys.stderr)
 
-    restored, confidence, stats = restore(frames, masks, method=args.method, window=args.window)
+    propainter = ProPainterOptions(directory=args.propainter_dir, python=args.propainter_python,
+                                   fp16=not args.propainter_fp32, max_pixels=args.propainter_max_pixels,
+                                   chunk=args.propainter_chunk, extra_args=tuple(shlex.split(args.propainter_args)))
+    try:
+        restored, confidence, stats = restore(frames, masks, method=args.method, window=args.window,
+                                              fill=args.fill, propainter=propainter)
+    except ProPainterNotFound as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     print(stats.summary())
 
     write_video(args.output, restored, fps, lossless=args.lossless)

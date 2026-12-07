@@ -5,8 +5,8 @@ train models:
 
   1. temporal_fill  copy the hidden background from neighbouring frames in which
                     it is visible, after aligning them to this frame (camera motion).
-  2. inpaint_spatial  fill what no frame ever revealed from the surrounding pixels
-                    (OpenCV Telea now; LaMa / ProPainter plug in here later).
+  2. fill           invent what no frame ever revealed: OpenCV inpainting (fast,
+                    blurry on big holes) or ProPainter (GPU, video-aware; propainter.py).
 
 Every output pixel is labelled in a confidence map (see Confidence).
 """
@@ -21,6 +21,9 @@ import cv2
 import numpy as np
 
 from .align import Aligner, warp_to
+from .propainter import ProPainterOptions, find_propainter, propainter_fill
+
+FILLS = ("telea", "ns", "propainter")
 
 
 class Confidence(IntEnum):
@@ -168,11 +171,20 @@ def inpaint_spatial(frames: np.ndarray, masks: np.ndarray, radius: int = 5,
 
 
 def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", window: int = 30,
-            spatial: str = "telea") -> tuple[np.ndarray, np.ndarray, RestoreStats]:
-    """Run the cascade. method: 'temporal' (copy, then inpaint the rest) or 'spatial' (inpaint only).
+            fill: str = "telea", propainter: ProPainterOptions | None = None,
+            ) -> tuple[np.ndarray, np.ndarray, RestoreStats]:
+    """Run the cascade.
 
+    method: 'temporal' = copy from aligned frames, then `fill` the rest;
+            'spatial'  = `fill` everything (e.g. ProPainter alone, as a baseline).
+    fill:   'telea' / 'ns' (OpenCV) or 'propainter'. Pixels it fills are marked
+            HALLUCINATED: ProPainter also propagates real pixels, but does not say which.
     Returns (restored frames, confidence map, stats).
     """
+    if fill not in FILLS:
+        raise ValueError(f"unknown fill {fill!r}, expected one of {FILLS}")
+    if fill == "propainter":
+        find_propainter((propainter or ProPainterOptions()).directory)  # fail before the slow part
     stats = RestoreStats(masked_px=int(masks.sum()))
     confidence = np.zeros(masks.shape, np.uint8)
     out = frames
@@ -198,10 +210,13 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
 
     if remaining.any():
         start = time.time()
-        out = inpaint_spatial(out, remaining, method=spatial)
+        if fill == "propainter":
+            out = propainter_fill(out, remaining, propainter)
+        else:
+            out = inpaint_spatial(out, remaining, method=fill)
         confidence[remaining] = Confidence.HALLUCINATED
         stats.hallucinated_px = int(remaining.sum())
-        stats.seconds["spatial"] = time.time() - start
+        stats.seconds[fill] = time.time() - start
 
     return out, confidence, stats
 
