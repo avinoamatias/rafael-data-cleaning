@@ -38,7 +38,7 @@ class Confidence(IntEnum):
 
 # BGR colours for visualising a confidence map
 CONFIDENCE_COLOURS = {
-    Confidence.RESTORED: (255, 140, 0),
+    Confidence.RESTORED: (0, 140, 255),  # orange
     Confidence.COPIED: (0, 200, 0),
     Confidence.HALLUCINATED: (0, 0, 255),
 }

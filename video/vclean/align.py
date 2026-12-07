@@ -206,12 +206,13 @@ class Aligner:
         return _scaled(h, 1 / scale)
 
     def _refine_ecc(self, src: int, dst: int, h: np.ndarray, passes: int = 2,
-                    outlier_k: float = 2.5, outlier_floor: float = 6.0) -> np.ndarray:
+                    outlier_k: float = 2.5, outlier_floor: float = 6.0, misalign_px: float = 1.0) -> np.ndarray:
         """Sub-pixel refinement by maximising image correlation (cv2.findTransformECC).
 
         Plain ECC fits every pixel, so moving objects (people, cars) pull it off: on
         real footage it made a correct estimate worse (0.02 px -> 1.3 px). Each pass
-        therefore first drops pixels that disagree under the current estimate.
+        therefore first drops pixels that disagree under the current estimate by more than
+        a misalignment of `misalign_px` would explain.
 
         Coarse to fine: the last pass runs at full resolution divided by a whole number,
         at most `ecc_fine_side` (1080p -> 960, 720p -> 640): a fractional scale made ECC
@@ -236,6 +237,10 @@ class Aligner:
                 return h
             residual = cv2.GaussianBlur(np.abs(warped - g_dst), (5, 5), 0)
             limit = max(outlier_k * float(np.median(residual[inside])), outlier_floor)
+            # a misalignment of d px leaves about |gradient| * d on every edge: that is what ECC is
+            # about to correct, not a moving object. Dropping those edges took away the signal ECC
+            # needs and biased slow steps towards no motion (0.5 px per step, 2-4 px over 30 frames)
+            limit = limit + _gradient(g_dst) * misalign_px
             moving = cv2.dilate((residual > limit).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
             keep = np.where((usable > 0) & ~moving, 255, 0).astype(np.uint8)
             # OpenCV documents this mask as marking valid pixels of the *input* (src) image, while
@@ -273,6 +278,13 @@ class Aligner:
         if h is None or inliers is None or int(inliers.sum()) < self.min_inliers:
             return None
         return h
+
+
+def _gradient(gray: np.ndarray) -> np.ndarray:
+    """Smoothed gradient magnitude, in grey levels per pixel."""
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) / 8
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) / 8
+    return cv2.GaussianBlur(cv2.magnitude(gx, gy), (5, 5), 0)
 
 
 def _scaled(h: np.ndarray, scale: float) -> np.ndarray:
