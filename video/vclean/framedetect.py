@@ -44,8 +44,8 @@ def load_detector(spec: str) -> FrameDetector:
 
 def load_attribute(spec: str, option: str):
     """'package.module:name' or 'path/to/file.py:name' -> that attribute of the module."""
-    module_name, _, func_name = spec.partition(":")
-    if not func_name:
+    module_name, sep, func_name = spec.rpartition(":")
+    if not sep or not module_name or not func_name:
         raise ValueError(f"{option} needs module:function, got {spec!r}")
     if module_name.endswith(".py"):
         path = Path(module_name).resolve()

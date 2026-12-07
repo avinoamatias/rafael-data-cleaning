@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the six videos of the dirtying team with the images team's fixer as the fill stage
-# (task 6 in video/STATUS.md), next to what we do today, and score them with the team's
+# (task 6 in video/STATUS.md), compare with OpenCV, and score them with the team's
 # video evaluator. Run from the repo root, with dirty-images cloned next to it.
 #
 #   video/scripts/run_fixer_compare.sh               # all versions, then the evaluator
@@ -8,8 +8,8 @@
 #   MASK_REPAIR_BACKEND=opencv video/scripts/run_fixer_compare.sh   # quick check, no weights
 #
 # Versions (every one with the true mask, --lossless):
-#   telea          copy from other frames + compute back, then OpenCV for the rest (as today)
-#   fixer          the same, then the images team's fixer for the rest (--inpainter)
+#   telea          copy from other frames + compute back, then OpenCV for the rest
+#   fixer          the same, then the default images team fixer
 #   fixer_only     the fixer alone on every frame (--method spatial), as a baseline
 #   fixer_noalpha  watermark only: copy, then the fixer (it computes the watermark back itself)
 # Controls, watermark only, not run unless named in VERSIONS:
@@ -28,7 +28,6 @@ CATEGORIES=${CATEGORIES:-"text big watermark"}
 CAMERAS=${CAMERAS:-"static moving"}
 export MASK_REPAIR_BACKEND=${MASK_REPAIR_BACKEND:-lama}
 export PYTHONDONTWRITEBYTECODE=1  # write nothing into the dirtying team's repo
-declare -A CLASS=([big]=Opaque [text]=Text [watermark]=Watermark)
 
 mkdir -p "$OUT"
 [ -f "$OUT/summary.tsv" ] || printf 'version\tcategory\tcamera\tseconds\tsummary\tfixer\n' > "$OUT/summary.tsv"
@@ -44,12 +43,12 @@ for version in $VERSIONS; do
       args=("$src/dirty.mp4" --mask "$src/mask.png" -o "$dst/cleaned.mp4" --lossless
             --save-confidence-raw "$dst/conf.npy")
       case $version in
-        telea)         ;;
-        fixer)         args+=(--inpainter "vclean.mask_repair_fill:${CLASS[$cat]}") ;;
-        fixer_only)    args+=(--method spatial --inpainter "vclean.mask_repair_fill:${CLASS[$cat]}") ;;
-        fixer_noalpha) args+=(--no-alpha --inpainter "vclean.mask_repair_fill:${CLASS[$cat]}") ;;
-        telea_noalpha) args+=(--no-alpha) ;;
-        fixer_inpaint) args+=(--inpainter vclean.mask_repair_fill:Text) ;;
+        telea)         args+=(--fill telea) ;;
+        fixer)         args+=(--category "$cat") ;;
+        fixer_only)    args+=(--method spatial --category "$cat") ;;
+        fixer_noalpha) args+=(--no-alpha --category "$cat") ;;
+        telea_noalpha) args+=(--no-alpha --fill telea) ;;
+        fixer_inpaint) args+=(--category text) ;;
         *) echo "unknown version $version" >&2; exit 2 ;;
       esac
       echo "== $version $cat/$cam"

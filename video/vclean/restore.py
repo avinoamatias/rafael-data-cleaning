@@ -25,10 +25,11 @@ import numpy as np
 
 from .align import Aligner, warp_to
 from .alpha import fit_alpha, invert_alpha
-from .inpainter import FrameInpainter, inpaint_frames
+from .inpainter import FrameInpainter, inpaint_frames, load_inpainter
+from .mask_repair_fill import CLASS_FOR_CATEGORY
 from .propainter import ProPainterOptions, find_propainter, propainter_fill
 
-FILLS = ("telea", "ns", "propainter")
+FILLS = ("team", "telea", "ns", "propainter")
 
 
 class Confidence(IntEnum):
@@ -212,9 +213,9 @@ def inpaint_spatial(frames: np.ndarray, masks: np.ndarray, radius: int = 5,
 
 
 def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", window: int = 30,
-            fill: str = "telea", propainter: ProPainterOptions | None = None, alpha: bool = True,
+            fill: str = "team", propainter: ProPainterOptions | None = None, alpha: bool = True,
             targets: range | None = None, first_frame: int = 0,
-            aligner: Aligner | None = None, inpainter: FrameInpainter | None = None,
+            aligner: Aligner | None = None, inpainter: FrameInpainter | None = None, category: str = "big",
             ) -> tuple[np.ndarray, np.ndarray, RestoreStats]:
     """Run the cascade.
 
@@ -222,7 +223,8 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
             'spatial'  = `fill` everything (e.g. ProPainter alone, as a baseline).
     alpha:  with 'temporal', undo semi-transparent overlays where their opacity can
             be fitted (pixels marked RESTORED; they replace copies there).
-    fill:   'telea' / 'ns' (OpenCV) or 'propainter'. Pixels it fills are marked
+    fill:   'team' uses the images team's fixer for category ('big', 'text', 'watermark').
+            Explicit alternatives are 'telea' / 'ns' (OpenCV) or 'propainter'. Filled pixels are marked
             HALLUCINATED: ProPainter also propagates real pixels, but does not say which.
     targets: the frames to restore (default all). The others only serve as sources,
             e.g. the context frames around a chunk (stream.py); they are returned as they are.
@@ -235,6 +237,8 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
     """
     if fill not in FILLS:
         raise ValueError(f"unknown fill {fill!r}, expected one of {FILLS}")
+    if fill == "team" and inpainter is None and category not in CLASS_FOR_CATEGORY:
+        raise ValueError(f"unknown overlay category {category!r}, expected one of {tuple(CLASS_FOR_CATEGORY)}")
     if fill == "propainter":
         if inpainter is not None:
             raise ValueError("fill='propainter' and an inpainter: choose one")
@@ -281,6 +285,8 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
     hole = remaining[sel]
     if hole.any():
         start = time.time()
+        if fill == "team" and inpainter is None:
+            inpainter = load_inpainter(f"{__package__}.mask_repair_fill:{CLASS_FOR_CATEGORY[category]}")
         stage = "inpainter" if inpainter is not None else fill
         if inpainter is not None:
             _, runs = inpaint_frames(out[sel], hole, inpainter, out=out[sel])

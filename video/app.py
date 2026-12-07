@@ -29,8 +29,8 @@ sys.path.insert(0, str(HERE / "scripts"))
 import clean  # noqa: E402
 import make_demo  # noqa: E402
 
-EXAMPLES = HERE.parent.parent / "dirty-images" / "videos"  # the dirtying team's clips, if cloned next to us
-FILL_CHOICES = {"OpenCV (CPU, fast)": "telea", "ProPainter (GPU)": "propainter"}
+EXAMPLES = Path(os.environ.get("DIRTY_IMAGES_DIR", HERE.parent.parent / "dirty-images")) / "videos"
+FILL_CHOICES = {"Images team's fixer": "team", "ProPainter (GPU)": "propainter"}
 
 
 def first_frame(video: str | None) -> np.ndarray | None:
@@ -76,8 +76,8 @@ def _save_mask(mask: np.ndarray, size: tuple[int, int], path: Path) -> Path:
 
 
 def clean_video(video: str, mask: str | np.ndarray | None = None, copy: bool = True, alpha: bool = True,
-                fill: str = "telea", max_frames: int | None = None,
-                workdir: str | Path | None = None) -> tuple[str, str, str, str]:
+                fill: str = "team", max_frames: int | None = None,
+                workdir: str | Path | None = None, category: str | None = None) -> tuple[str, str, str, str]:
     """Clean one video. mask: a PNG path, an array (painted), or None to detect.
     Returns (cleaned video, before/after grid video, confidence video, report text)."""
     work = Path(workdir or tempfile.mkdtemp(prefix="vclean_"))
@@ -91,6 +91,8 @@ def clean_video(video: str, mask: str | np.ndarray | None = None, copy: bool = T
         mask_png = _save_mask(m, _video_size(video), work / "mask.png")
     args = [str(video), "-o", str(out), "--save-confidence", str(vis), "--save-confidence-raw", str(raw),
             "--method", "temporal" if copy else "spatial", "--fill", fill]
+    if category:
+        args += ["--category", category]
     if not alpha:
         args.append("--no-alpha")
     if mask_png is not None:
@@ -137,13 +139,14 @@ def build_ui():
 
     fills = {k: v for k, v in FILL_CHOICES.items() if v != "propainter" or os.environ.get("PROPAINTER_DIR")}
 
-    def run(video, mask_file, editor, copy, alpha, fill, max_frames, progress=gr.Progress()):
+    def run(video, mask_file, editor, copy, alpha, fill, max_frames, category, progress=gr.Progress()):
         if not video:
             raise gr.Error("Upload a video first.")
         mask = mask_file or painted_mask(editor)
         progress(0.1, desc="cleaning...")
         try:
-            return clean_video(video, mask, copy=copy, alpha=alpha, fill=fills[fill], max_frames=max_frames or None)
+            return clean_video(video, mask, copy=copy, alpha=alpha, fill=fills[fill],
+                               max_frames=max_frames or None, category=category)
         except (RuntimeError, ValueError) as e:
             raise gr.Error(str(e))
 
@@ -154,6 +157,8 @@ def build_ui():
         with gr.Row():
             with gr.Column():
                 video = gr.Video(label="Dirty video", sources=["upload"])
+                category = gr.Radio([("Block or opaque mark", "big"), ("Text", "text"), ("Watermark", "watermark")],
+                                    value="big", label="Overlay type")
                 with gr.Tab("Mask: detect"):
                     gr.Markdown("Used when no mask is uploaded or painted in the other tabs: the overlay is "
                                 "found because it stays put on the screen while the scene moves. Needs camera "
@@ -182,11 +187,12 @@ def build_ui():
                 gr.Markdown("Colours: **green** copied from another frame, **orange** computed back, "
                             "**red** invented. Pixels outside the mask are left untouched.")
         video.change(first_frame, video, editor)
-        go.click(run, [video, mask_file, editor, copy, alpha, fill, max_frames],
+        go.click(run, [video, mask_file, editor, copy, alpha, fill, max_frames, category],
                  [cleaned, grid, confidence, result])
         if EXAMPLES.is_dir():
             clips = sorted(EXAMPLES.glob("*/*/dirty.mp4"))
-            gr.Examples([[str(c), str(c.parent / "mask.png")] for c in clips], [video, mask_file],
+            gr.Examples([[str(c), str(c.parent / "mask.png"), clean.clip_category(c)] for c in clips],
+                        [video, mask_file, category],
                         label="The dirtying team's test clips (with their masks)")
     return ui
 

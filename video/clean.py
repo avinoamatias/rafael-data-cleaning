@@ -38,6 +38,7 @@ from vclean.detect import detect_overlays  # noqa: E402
 from vclean.framedetect import detect_with_frame_detector, load_detector  # noqa: E402
 from vclean.inpainter import load_inpainter  # noqa: E402
 from vclean.mask import dilate_masks  # noqa: E402
+from vclean.mask_repair_fill import CLASS_FOR_CATEGORY, clip_category  # noqa: E402
 from vclean.propainter import ProPainterNotFound, ProPainterOptions, find_propainter  # noqa: E402
 from vclean.restore import FILLS, RestoreStats, restore, visualise_confidence  # noqa: E402
 from vclean.stream import BYTES_PER_PIXEL, MaskCountError, frames_that_fit, iter_chunks  # noqa: E402
@@ -65,9 +66,12 @@ def main(argv: list[str] | None = None) -> int:
                         "spatial: fill everything (e.g. ProPainter alone, for comparison)")
     p.add_argument("--no-alpha", action="store_true",
                    help="do not undo semi-transparent overlays by alpha inversion (on by default with temporal)")
-    p.add_argument("--fill", choices=FILLS, default="telea",
-                   help="what invents the pixels no frame revealed: OpenCV telea/ns (CPU, fast) "
-                        "or propainter (GPU). Default telea")
+    p.add_argument("--fill", choices=FILLS, default="team",
+                   help="fill remaining pixels with the images team's fixer (default), OpenCV telea/ns "
+                        "for comparisons, or ProPainter (GPU)")
+    p.add_argument("--category", choices=CLASS_FOR_CATEGORY,
+                   help="overlay type for the team fixer. Inferred from <category>/<static|moving>/; "
+                        "unlabelled input defaults to big (opaque).")
     p.add_argument("--inpainter", help="fill with a single-image model instead of --fill: module:name or "
                                        "path/file.py:name, (frame BGR uint8, mask 0/255) -> frame; a class is "
                                        "instantiated without arguments")
@@ -92,6 +96,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--save-confidence-raw", help=".npy file with the raw confidence codes (T,H,W uint8)")
     p.add_argument("--lossless", action="store_true", help="lossless H.264 output (for evaluation)")
     args = p.parse_args(argv)
+    category = args.category or clip_category(args.input)
+    if args.fill == "team" and not args.inpainter:
+        print(f"single-image fill: images team's fixer, category={category}")
     if args.inpainter and args.fill == "propainter":
         print("error: --inpainter replaces --fill: give one of them", file=sys.stderr)
         return 2
@@ -168,8 +175,8 @@ def main(argv: list[str] | None = None) -> int:
                                                       fill=args.fill, propainter=propainter,
                                                       alpha=not args.no_alpha, first_frame=chunk.first,
                                                       targets=range(chunk.keep.start, chunk.keep.stop),
-                                                      aligner=aligner, inpainter=inpainter)
-            except ProPainterNotFound as e:
+                                                      aligner=aligner, inpainter=inpainter, category=category)
+            except (ProPainterNotFound, FileNotFoundError, ModuleNotFoundError) as e:
                 print(f"error: {e}", file=sys.stderr)
                 return 2
             if args.method == "temporal":

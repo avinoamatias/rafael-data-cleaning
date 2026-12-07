@@ -31,8 +31,8 @@ Cascade – each stage only handles what the previous one left behind:
    1. Copy real pixels from aligned neighbouring frames (homography / optical flow).
    2. Inverse alpha blending for semi-transparent watermarks (Dekel et al., CVPR 2017):
       opacity fitted from the copies of step 1, then computed back from each frame's own pixels.
-   3. Flow-guided video inpainting (ProPainter / E2FGVI) for the remainder.
-   4. Spatial inpainting (LaMa) or video diffusion for holes never revealed.
+   3. Send remaining holes to the images team's single-image fixer. The same fixer handles the entire mask in spatial mode.
+      A stable hole can reuse its previous fill. ProPainter is an optional video-aware alternative.
 4. **Output** – clean video + per-frame mask + confidence map (restored / copied / hallucinated).
 
 | Module (`video/vclean/`) | In → out |
@@ -58,6 +58,19 @@ Status, results on the dirtying team's videos and the to-do list: [`video/STATUS
 cd video
 pip install -r requirements.txt
 ```
+
+For the default fill, place the team's `dirty-images` repository next to this one or set
+`DIRTY_IMAGES_DIR` to its location. The fixer loads its weights when first needed
+(`LAMA_MODEL` can point to a local copy). From the repository root:
+
+```bash
+python video/clean.py clip.mp4 --mask mask.png --category watermark -o cleaned.mp4
+```
+
+Use `--category text`, `watermark` or `big` (blocks and opaque marks). The CLI reads the
+category from `<category>/<static|moving>/` for the team's clips. Other unlabelled inputs
+use the opaque setting. The demo has an overlay type selector. Use `--fill telea` to
+reproduce the OpenCV reference runs.
 
 ### ProPainter (optional, GPU) – `--fill propainter`
 ProPainter is licensed for **non-commercial use only** (NTU S-Lab License 1.0), so its code

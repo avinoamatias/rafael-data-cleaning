@@ -90,7 +90,7 @@ def test_aligner_splits_at_scene_cut(scene):
 
 def test_temporal_fill_recovers_real_pixels(scene):
     clean, dirty, masks = scene
-    out, conf, stats = restore(dirty, masks, method="temporal", window=12)
+    out, conf, stats = restore(dirty, masks, method="temporal", window=12, fill="telea")
     copied = conf == Confidence.COPIED
     assert copied[masks].mean() > 0.95, stats.summary()
     err = np.abs(out.astype(int) - clean.astype(int))[copied].mean()
@@ -106,7 +106,7 @@ def test_temporal_fill_handles_separate_overlays(scene):
     masks[:, 70:88, 95:120] = True  # bottom-right "timestamp"
     dirty = clean.copy()
     dirty[masks] = 0
-    out, conf, stats = restore(dirty, masks, window=12)
+    out, conf, stats = restore(dirty, masks, window=12, fill="telea")
     for box in ((slice(None), slice(5, 20), slice(8, 30)), (slice(None), slice(70, 88), slice(95, 120))):
         copied = conf[box] == Confidence.COPIED
         assert copied.mean() > 0.9, stats.summary()
@@ -122,11 +122,11 @@ def test_alpha_inversion_restores_semi_transparent_overlay(scene):
     colour = np.array([40, 200, 230], np.float32)
     dirty = np.rint(alpha[None, ..., None] * colour + (1 - alpha[None, ..., None]) * clean).astype(np.uint8)
 
-    out, conf, stats = restore(dirty, masks, window=12)
+    out, conf, stats = restore(dirty, masks, window=12, fill="telea")
     restored = conf == Confidence.RESTORED
     assert restored[masks].mean() > 0.9, stats.summary()
     err = np.abs(out.astype(int) - clean.astype(int))[masks].mean()
-    copy_only, _, _ = restore(dirty, masks, window=12, alpha=False)
+    copy_only, _, _ = restore(dirty, masks, window=12, alpha=False, fill="telea")
     err_copy = np.abs(copy_only.astype(int) - clean.astype(int))[masks].mean()
     assert err < 2.0 and err < err_copy, f"alpha {err:.2f} vs copy only {err_copy:.2f}"
     assert (out[~masks] == dirty[~masks]).all()
@@ -134,13 +134,13 @@ def test_alpha_inversion_restores_semi_transparent_overlay(scene):
 
 def test_alpha_inversion_ignores_opaque_overlay(scene):
     _, dirty, masks = scene  # black box: nothing to compute back
-    _, conf, _ = restore(dirty, masks, window=12)
+    _, conf, _ = restore(dirty, masks, window=12, fill="telea")
     assert not (conf == Confidence.RESTORED).any()
 
 
 def test_spatial_only_marks_everything_invented(scene):
     _, dirty, masks = scene
-    _, conf, _ = restore(dirty, masks, method="spatial")
+    _, conf, _ = restore(dirty, masks, method="spatial", fill="telea")
     assert (conf[masks] == Confidence.HALLUCINATED).all()
 
 
@@ -275,6 +275,48 @@ def _fixer_available() -> bool:
         return True
     except FileNotFoundError:
         return False
+
+
+@pytest.mark.parametrize("folder,override,value", [("big", None, 1), ("text", None, 2),
+                                                   ("text", "watermark", 3), ("unknown", None, 1)])
+def test_default_cli_routes_spatial_fill_to_team(tmp_path, monkeypatch, folder, override, value):
+    from vclean import mask_repair_fill
+
+    calls = []
+
+    class Pipeline:
+        last_report = {}
+
+        def repair(self, frame, classes):
+            calls.append(classes.copy())
+            return np.full_like(frame, 83)
+
+    monkeypatch.setattr(mask_repair_fill, "pipeline", Pipeline)
+    frames = np.zeros((3, H, W, 3), np.uint8)
+    masks = np.zeros((3, H, W), bool)
+    masks[:, BOX[0], BOX[1]] = True
+    src, msk = _as_folders(tmp_path / folder / "moving", frames, masks)
+    out = tmp_path / "out"
+    args = [str(src), "--mask", str(msk), "--mask-dilate", "0", "--method", "spatial", "-o", str(out)]
+    if override:
+        args.extend(["--category", override])
+    assert clean.main(args) == 0
+    assert len(calls) == 1  # identical frames reuse the team's first fill
+    np.testing.assert_array_equal(calls[0], masks[0] * value)
+    result, _ = read_video(out)
+    assert (result[masks] == 83).all() and (result[~masks] == 0).all()
+
+
+def test_no_holes_needs_no_team_model(monkeypatch):
+    from vclean import mask_repair_fill
+
+    def unexpected_load():
+        pytest.fail("a fully restored clip must not load the image model")
+
+    monkeypatch.setattr(mask_repair_fill, "pipeline", unexpected_load)
+    frames = np.zeros((2, H, W, 3), np.uint8)
+    restored, _, _ = restore(frames, np.zeros(frames.shape[:3], bool), method="spatial")
+    np.testing.assert_array_equal(restored, frames)
 
 
 @pytest.mark.skipif(not _fixer_available(), reason="clone dirty-images next to this repo (the images team's fixer)")
@@ -425,7 +467,7 @@ def test_cli_in_chunks_matches_one_pass(tmp_path, scene):
         out = tmp_path / name
         # copying must match exactly; alpha is left out: its opacity is fitted per chunk, by design
         assert clean.main([str(src), "--mask", str(msk), "-o", str(out / "v"), "--window", "3", "--no-alpha",
-                           "--memory-gb", memory, "--save-confidence-raw", str(out / "c.npy")]) == 0
+                           "--fill", "telea", "--memory-gb", memory, "--save-confidence-raw", str(out / "c.npy")]) == 0
         results[name] = (read_video(out / "v")[0], np.load(out / "c.npy"))
     (one, conf_one), (chunks, conf_chunks) = results["one"], results["chunks"]
     assert one.shape == chunks.shape == dirty.shape and conf_one.shape == masks.shape
@@ -439,7 +481,7 @@ def test_cli_in_chunks_detects_and_writes_every_output(tmp_path, scene):
     src, _ = _as_folders(tmp_path, dirty, masks)
     o = tmp_path / "o"
     assert clean.main([str(src), "-o", str(o / "v.mp4"), "--window", "3", "--memory-gb", "0.00155",
-                       "--save-mask", str(o / "m"), "--save-confidence", str(o / "c.mp4"),
+                       "--fill", "telea", "--save-mask", str(o / "m"), "--save-confidence", str(o / "c.mp4"),
                        "--save-confidence-raw", str(o / "c.npy")]) == 0
     assert read_video(o / "v.mp4")[0].shape == dirty.shape
     assert read_video(o / "c.mp4")[0].shape == dirty.shape
@@ -471,16 +513,17 @@ def test_cli_inpainter_on_a_static_camera(tmp_path):
                        "--fill", "propainter"]) == 2
 
 
-def test_app_cleans_with_a_painted_mask(tmp_path, scene):
+def test_app_cleans_with_a_painted_mask(tmp_path, scene, monkeypatch):
     import app  # the demo UI; its processing needs no gradio
 
     _, dirty, masks = scene
+    monkeypatch.setattr("vclean.mask_repair_fill.Text", _OpenCVInpainter)
     write_video(tmp_path / "dirty.mp4", dirty, 25)
     painted = np.zeros((H, W, 4), np.uint8)  # an editor layer: RGBA strokes
     painted[masks[0]] = (255, 0, 255, 255)
     mask = app.painted_mask({"background": dirty[0], "layers": [painted]})
     assert (mask == masks[0]).all() and app.painted_mask({"layers": []}) is None
-    out, grid, vis, text = app.clean_video(str(tmp_path / "dirty.mp4"), mask, workdir=tmp_path / "w")
+    out, grid, vis, text = app.clean_video(str(tmp_path / "dirty.mp4"), mask, workdir=tmp_path / "w", category="text")
     cleaned = read_video(out)[0]
     assert cleaned.shape == dirty.shape and read_video(vis)[0].shape == dirty.shape
     from make_demo import HEADER
