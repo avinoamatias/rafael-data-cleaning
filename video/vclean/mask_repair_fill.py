@@ -18,6 +18,8 @@ its folder (videos/<text|big|watermark>/...), see CLASS_FOR_CATEGORY.
   MASK_REPAIR_BACKEND  lama (default, their best; slow on CPU), lama-fast, migan, opencv
   MASK_REPAIR_DEVICE   cpu / cuda (default: cuda if available)
   MASK_REPAIR_FIT      exact (default: only pixels in the mask change) or loose
+  MASK_REPAIR_OPTIONS  their opt-in switches to turn on, comma-separated RepairConfig fields
+                       (e.g. wm_thin_strokes,wm_preserve_background); default none
 LaMa's weights (~200MB) download on first use, or come from LAMA_MODEL.
 The pipeline (and the model in it) is built once per process and shared by the classes.
 """
@@ -44,9 +46,10 @@ def dirty_images_dir() -> Path:
     return path
 
 
-def settings() -> tuple[str, str | None, str]:
+def settings() -> tuple[str, str | None, str, tuple[str, ...]]:
+    options = tuple(sorted(o.strip() for o in os.environ.get("MASK_REPAIR_OPTIONS", "").split(",") if o.strip()))
     return (os.environ.get("MASK_REPAIR_BACKEND", "lama"), os.environ.get("MASK_REPAIR_DEVICE") or None,
-            os.environ.get("MASK_REPAIR_FIT", "exact"))
+            os.environ.get("MASK_REPAIR_FIT", "exact"), options)
 
 
 def pipeline():
@@ -63,8 +66,12 @@ def pipeline():
         finally:
             sys.dont_write_bytecode = write_bytecode
 
-        backend, device, fit = key
-        _pipelines[key] = ImageRepairPipeline(make_backend(backend, device=device), RepairConfig.for_masks(fit))
+        backend, device, fit, options = key
+        unknown = [o for o in options if not isinstance(getattr(RepairConfig, o, None), bool)]
+        if unknown:
+            raise ValueError(f"MASK_REPAIR_OPTIONS: not an on/off switch of the fixer: {', '.join(unknown)}")
+        config = RepairConfig.for_masks(fit, **dict.fromkeys(options, True))
+        _pipelines[key] = ImageRepairPipeline(make_backend(backend, device=device), config)
     return _pipelines[key]
 
 
@@ -86,8 +93,9 @@ class _Fixer:
         return out
 
     def summary(self) -> str:
-        backend, _, fit = settings()
-        text = f"images team's fixer ({backend}, {fit}): {self.runs} runs, {self.totals['seconds']:.1f} s"
+        backend, _, fit, options = settings()
+        text = (f"images team's fixer ({', '.join((backend, fit, *options))}): "
+                f"{self.runs} runs, {self.totals['seconds']:.1f} s")
         if self.CLASS_VALUE == 3 and self.totals["wm_components"]:
             text += (f"; watermark parts computed back {self.totals['wm_inverted']:,}, "
                      f"inpainted {self.totals['wm_fallback']:,}")
