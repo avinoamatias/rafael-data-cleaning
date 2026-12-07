@@ -80,7 +80,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"read {t_count} frames {w}x{h} @ {fps:.1f} fps")
 
     if args.mask:
-        masks = dilate_masks(read_masks(args.mask, t_count, (h, w)), args.mask_dilate)
+        masks = read_masks(args.mask, t_count, (h, w), allow_extra=args.max_frames is not None)
+        masks = dilate_masks(masks, args.mask_dilate)
         print(f"masks loaded: {masks.mean() * 100:.2f}% of pixels")
     else:
         masks, infos = detect_overlays(frames, window=args.detect_window)

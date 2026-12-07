@@ -215,7 +215,13 @@ class Aligner:
             residual = cv2.GaussianBlur(np.abs(warped - g_dst), (5, 5), 0)
             limit = max(outlier_k * float(np.median(residual[inside])), outlier_floor)
             moving = cv2.dilate((residual > limit).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
-            template_mask = np.where((usable > 0) & ~moving, 255, 0).astype(np.uint8)
+            keep = np.where((usable > 0) & ~moving, 255, 0).astype(np.uint8)
+            # OpenCV documents this mask as marking valid pixels of the *input* (src) image, while
+            # it is built in template (dst) coordinates: also move it into src coordinates and
+            # keep only pixels valid in both, so moving objects are excluded either way
+            keep_src = cv2.warpPerspective(keep, hs, size, flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
+                                           borderMode=cv2.BORDER_CONSTANT, borderValue=255)
+            template_mask = cv2.bitwise_and(keep, keep_src)
             # ECC warp maps template (dst) coords -> input (src) coords
             warp = _scaled(np.linalg.inv(refined), scale).astype(np.float32)
             try:

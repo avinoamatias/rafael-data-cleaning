@@ -36,9 +36,13 @@ def fill_holes(mask: np.ndarray) -> np.ndarray:
     return mask | enclosed
 
 
-def clean_mask(mask: np.ndarray, open_px: int = 1, close_px: int = 3, min_area: int = 20,
+def clean_mask(mask: np.ndarray, open_px: int = 0, close_px: int = 3, min_area: int = 20,
                holes: bool = True, dilate_px: int = 4) -> np.ndarray:
-    """Remove speckles, close gaps (e.g. inside letters), drop tiny blobs, fill holes, dilate."""
+    """Close gaps (e.g. inside letters), drop tiny blobs, fill holes, dilate.
+
+    Speckles are removed by area (min_area), not by opening: an opening would also
+    erase 1-2 px lines, which are overlays too.
+    """
     m = mask.astype(np.uint8)
     if open_px:
         m = cv2.morphologyEx(m, cv2.MORPH_OPEN, _disk(open_px))

@@ -62,14 +62,16 @@ def write_video(path: str | Path, frames: np.ndarray, fps: float, lossless: bool
     path.parent.mkdir(parents=True, exist_ok=True)
     _, h, w = frames.shape[:3]
     if shutil.which("ffmpeg"):
-        quality = ["-crf", "0", "-pix_fmt", "yuv444p"] if lossless else ["-crf", "17", "-pix_fmt", "yuv420p"]
-        cmd = [
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", f"{fps}", "-i", "-",
-            # yuv420p needs even width/height
-            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-            "-c:v", "libx264", *quality, str(path),
-        ]
+        if lossless:
+            # RGB H.264, crf 0: bit-exact (a YUV detour would round every pixel by 1-2 levels)
+            codec = ["-c:v", "libx264rgb", "-crf", "0", "-pix_fmt", "bgr24"]
+        else:
+            # yuv420p needs even width/height; keep the exact size with 4:4:4 when it is odd
+            chroma = "yuv420p" if w % 2 == 0 and h % 2 == 0 else "yuv444p"
+            codec = ["-c:v", "libx264", "-crf", "17", "-pix_fmt", chroma]
+        cmd = ["ffmpeg", "-y", "-loglevel", "error",
+               "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", f"{fps}", "-i", "-",
+               *codec, str(path)]
         proc = subprocess.run(cmd, input=np.ascontiguousarray(frames).tobytes(), capture_output=True)
         if proc.returncode != 0:
             raise IOError(f"ffmpeg failed: {proc.stderr.decode(errors='replace')}")
@@ -81,14 +83,19 @@ def write_video(path: str | Path, frames: np.ndarray, fps: float, lossless: bool
     writer.release()
 
 
-def read_masks(path: str | Path, n_frames: int, size: tuple[int, int]) -> np.ndarray:
+MASK_THRESHOLD = 10  # of 255: soft / semi-transparent masks count; lossy-video noise does not
+
+
+def read_masks(path: str | Path, n_frames: int, size: tuple[int, int], allow_extra: bool = False) -> np.ndarray:
     """Read masks for a video with `n_frames` frames of (H, W) = `size`.
 
     `path` may be:
       - a folder of per-frame mask images (sorted by name), or one image in the folder,
       - a single mask image, used for every frame (static overlay),
       - a mask video.
-    Any non-black pixel counts as overlay. Masks are resized (nearest) if needed.
+    Any pixel brighter than MASK_THRESHOLD counts as overlay, so soft masks (alpha of a
+    semi-transparent watermark) are kept whole. Masks are resized (nearest) if needed.
+    allow_extra: more masks than frames is fine (video read with max_frames); the first are used.
     """
     path = Path(path)
     if path.is_dir():
@@ -111,11 +118,13 @@ def read_masks(path: str | Path, n_frames: int, size: tuple[int, int]) -> np.nda
             raise IOError(f"could not read a mask image under {path}")
         if m.shape != (h, w):
             m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
-        masks.append(m > 127)
+        masks.append(m > MASK_THRESHOLD)
     masks = np.stack(masks)
 
     if len(masks) == 1:
         return np.repeat(masks, n_frames, axis=0)
+    if allow_extra and len(masks) > n_frames:
+        return masks[:n_frames]
     if len(masks) != n_frames:
         raise ValueError(f"{len(masks)} masks for {n_frames} frames in {path}")
     return masks

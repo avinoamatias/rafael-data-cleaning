@@ -89,74 +89,86 @@ def temporal_fill(frames: np.ndarray, masks: np.ndarray, aligner: Aligner | None
 
     For each frame t, neighbours t±1, t±2, ... (up to `window`) are warped onto t.
     A warped neighbour is used only if it matches frame t on a ring of known
-    pixels around the hole (rejects bad alignment, moving objects, scene cuts).
+    pixels around the hole (rejects bad alignment, moving objects, scene cuts);
+    a neighbour that cannot be checked (too little of the ring visible) is not used.
     Each hole pixel takes the median of up to `votes` valid candidates.
+    Separate overlays (a logo in one corner, a timestamp in another) are handled
+    one by one: small crops, and a person passing one does not block the other.
 
     Returns (filled frames, bool map of pixels that were filled).
     """
-    t_count = len(frames)
     out = frames.copy()
     filled = np.zeros_like(masks)
     aligner = aligner or Aligner(frames, masks)
     usable = (~masks).astype(np.uint8)
     ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_px + 1, 2 * ring_px + 1))
 
-    for t in range(t_count):
-        hole_full = masks[t]
-        if not hole_full.any():
+    for t in range(len(frames)):
+        if not masks[t].any():
             continue
-        x0, y0, x1, y1 = _bbox(hole_full, ring_px + 2)
-        hole = hole_full[y0:y1, x0:x1]
-        crop_shape = hole.shape
-        target = frames[t, y0:y1, x0:x1].astype(np.float32)
-        ring = (cv2.dilate(hole.astype(np.uint8), ring_kernel) > 0) & ~hole
-
-        candidates, uses = [], []
-        count = np.zeros(crop_shape, np.int32)
-        for d in _offsets(window):
-            s = t + d
-            if not 0 <= s < t_count:
-                continue
-            h = aligner.homography(s, t)
-            if h is None:
-                continue
-            # usable = inside the neighbour's frame and not overlay there
-            valid = warp_to(usable[s], h, crop_shape, (x0, y0), nearest=True) > 0
-            if not (valid & hole).any():
-                continue  # this neighbour hides the same pixels (e.g. camera did not move)
-            warped = warp_to(frames[s], h, crop_shape, (x0, y0)).astype(np.float32)
-
-            check = ring & valid
-            if check.sum() >= min_ring_px:
-                # exposure may differ between frames: match per-channel gain on the ring
-                gain = (target[check].mean(0) + 1) / (warped[check].mean(0) + 1)
-                warped *= np.clip(gain, 0.8, 1.25)
-                err = np.median(np.abs(warped[check] - target[check]).mean(-1))
-                if err > ring_tol:
-                    continue
-
-            use = valid & hole & (count < votes)
-            if not use.any():
-                continue
-            candidates.append(warped)
-            uses.append(use)
-            count += use
-            if (count[hole] >= votes).all():
-                break
-
-        if not candidates:
-            continue
-        stack = np.stack(candidates)
-        stack[~np.stack(uses)] = np.nan
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN pixels = nothing found
-            median = np.nanmedian(stack, axis=0)
-        got = hole & (count > 0)
-        region = out[t, y0:y1, x0:x1]
-        region[got] = np.clip(np.rint(median[got]), 0, 255).astype(np.uint8)
-        filled[t, y0:y1, x0:x1] = got
-
+        # holes closer than about two rings (e.g. letters of one caption) are one region
+        n, labels = cv2.connectedComponents((cv2.dilate(masks[t].astype(np.uint8), ring_kernel) > 0).astype(np.uint8))
+        for k in range(1, n):
+            region = masks[t] & (labels == k)
+            if region.any():
+                _fill_region(frames, masks, usable, aligner, t, region, out, filled, window, votes,
+                             ring_kernel, ring_px, ring_tol, min_ring_px)
     return out, filled
+
+
+def _fill_region(frames, masks, usable, aligner, t, region, out, filled, window, votes,
+                 ring_kernel, ring_px, ring_tol, min_ring_px) -> None:
+    """temporal_fill for one connected region of frame t's mask (writes into out / filled)."""
+    x0, y0, x1, y1 = _bbox(region, ring_px + 2)
+    hole = region[y0:y1, x0:x1]
+    crop_shape = hole.shape
+    target = frames[t, y0:y1, x0:x1].astype(np.float32)
+    ring = (cv2.dilate(hole.astype(np.uint8), ring_kernel) > 0) & ~masks[t, y0:y1, x0:x1]
+
+    candidates, uses = [], []
+    count = np.zeros(crop_shape, np.int32)
+    for d in _offsets(window):
+        s = t + d
+        if not 0 <= s < len(frames):
+            continue
+        h = aligner.homography(s, t)
+        if h is None:
+            continue
+        # usable = inside the neighbour's frame and not overlay there
+        valid = warp_to(usable[s], h, crop_shape, (x0, y0), nearest=True) > 0
+        if not (valid & hole).any():
+            continue  # this neighbour hides the same pixels (e.g. camera did not move)
+        check = ring & valid
+        if check.sum() < min_ring_px:
+            continue  # cannot verify this neighbour here: do not trust it
+        warped = warp_to(frames[s], h, crop_shape, (x0, y0)).astype(np.float32)
+        # exposure may differ between frames: match per-channel gain on the ring
+        gain = (target[check].mean(0) + 1) / (warped[check].mean(0) + 1)
+        warped *= np.clip(gain, 0.8, 1.25)
+        err = np.median(np.abs(warped[check] - target[check]).mean(-1))
+        if err > ring_tol:
+            continue
+
+        use = valid & hole & (count < votes)
+        if not use.any():
+            continue
+        candidates.append(warped)
+        uses.append(use)
+        count += use
+        if (count[hole] >= votes).all():
+            break
+
+    if not candidates:
+        return
+    stack = np.stack(candidates)
+    stack[~np.stack(uses)] = np.nan
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN pixels = nothing found
+        median = np.nanmedian(stack, axis=0)
+    got = hole & (count > 0)
+    crop = out[t, y0:y1, x0:x1]
+    crop[got] = np.clip(np.rint(median[got]), 0, 255).astype(np.uint8)
+    filled[t, y0:y1, x0:x1] |= got
 
 
 def inpaint_spatial(frames: np.ndarray, masks: np.ndarray, radius: int = 5,

@@ -102,7 +102,7 @@ def process_size(width: int, height: int, max_pixels: int) -> tuple[int, int, bo
     if width * height <= max_pixels:
         return (max(math.ceil(width / 8) * 8, MIN_SIDE), max(math.ceil(height / 8) * 8, MIN_SIDE), False)
     scale = math.sqrt(max_pixels / (width * height))
-    return max(int(width * scale) // 8 * 8, 8), max(int(height * scale) // 8 * 8, 8), True
+    return (max(int(width * scale) // 8 * 8, MIN_SIDE), max(int(height * scale) // 8 * 8, MIN_SIDE), True)
 
 
 def to_process(frame: np.ndarray, mask: np.ndarray, size: tuple[int, int, bool]) -> tuple[np.ndarray, np.ndarray]:
@@ -115,8 +115,10 @@ def to_process(frame: np.ndarray, mask: np.ndarray, size: tuple[int, int, bool])
         return cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_AREA), m
     h, w = mask.shape
     pad = (0, ph - h, 0, pw - w)
+    # the mask is mirrored too: an overlay touching the edge is mirrored into the padding,
+    # and must stay marked there, or ProPainter would copy it back as known background
     return (cv2.copyMakeBorder(frame, *pad, cv2.BORDER_REFLECT_101),
-            cv2.copyMakeBorder(m, *pad, cv2.BORDER_CONSTANT, value=0))
+            cv2.copyMakeBorder(m, *pad, cv2.BORDER_REFLECT_101))
 
 
 def from_process(frame: np.ndarray, width: int, height: int, scaled: bool) -> np.ndarray:

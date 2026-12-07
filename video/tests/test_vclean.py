@@ -75,6 +75,21 @@ def test_temporal_fill_recovers_real_pixels(scene):
     assert (out[~masks] == dirty[~masks]).all(), "pixels outside the mask must be untouched"
 
 
+def test_temporal_fill_handles_separate_overlays(scene):
+    clean, _, _ = scene
+    masks = np.zeros((T, H, W), bool)
+    masks[:, 5:20, 8:30] = True    # top-left "logo"
+    masks[:, 70:88, 95:120] = True  # bottom-right "timestamp"
+    dirty = clean.copy()
+    dirty[masks] = 0
+    out, conf, stats = restore(dirty, masks, window=12)
+    for box in ((slice(None), slice(5, 20), slice(8, 30)), (slice(None), slice(70, 88), slice(95, 120))):
+        copied = conf[box] == Confidence.COPIED
+        assert copied.mean() > 0.9, stats.summary()
+        # 8, not 6: the top-left box is near the frame edge (6.2 before regions were split too)
+        assert np.abs(out[box].astype(int) - clean[box].astype(int))[copied].mean() < 8
+
+
 def test_spatial_only_marks_everything_invented(scene):
     _, dirty, masks = scene
     _, conf, _ = restore(dirty, masks, method="spatial")
@@ -100,6 +115,9 @@ def test_fill_holes_and_clean_mask():
     speck = np.zeros((30, 30), bool)
     speck[2, 2] = True
     assert not clean_mask(speck, dilate_px=0).any()
+    line = np.zeros((30, 30), bool)
+    line[10, 2:28] = True  # 1-px line overlay
+    assert clean_mask(line, dilate_px=0)[10, 2:28].all()
 
 
 def test_temporal_smooth_removes_single_frame_flicker():
@@ -113,13 +131,22 @@ def test_temporal_smooth_removes_single_frame_flicker():
 
 def test_video_and_mask_roundtrip(tmp_path, scene):
     clean, _, masks = scene
-    write_video(tmp_path / "v.mp4", clean, 25, lossless=True)
+    odd = np.ascontiguousarray(clean[:, :-1, :-1])  # odd height and width
+    write_video(tmp_path / "v.mp4", odd, 25, lossless=True)
     frames, fps = read_video(tmp_path / "v.mp4")
-    assert frames.shape == clean.shape and fps == pytest.approx(25)
+    assert frames.shape == odd.shape and fps == pytest.approx(25)
+    assert (frames == odd).all(), "--lossless must be bit-exact"
+    write_video(tmp_path / "lossy.mp4", odd, 25)
+    assert read_video(tmp_path / "lossy.mp4")[0].shape == odd.shape, "size must match the source"
     write_masks(tmp_path / "m", masks)
     assert (read_masks(tmp_path / "m", T, (H, W)) == masks).all()
     cv2.imwrite(str(tmp_path / "one.png"), masks[0].astype(np.uint8) * 255)
     assert read_masks(tmp_path / "one.png", T, (H, W)).shape == (T, H, W)
+    cv2.imwrite(str(tmp_path / "soft.png"), masks[0].astype(np.uint8) * 102)  # 40% alpha mask
+    assert (read_masks(tmp_path / "soft.png", 1, (H, W))[0] == masks[0]).all()
+    with pytest.raises(ValueError):
+        read_masks(tmp_path / "m", T - 4, (H, W))
+    assert len(read_masks(tmp_path / "m", T - 4, (H, W), allow_extra=True)) == T - 4
 
 
 def test_propainter_sizes_pad_small_and_shrink_large_frames():
@@ -133,6 +160,11 @@ def test_propainter_sizes_pad_small_and_shrink_large_frames():
     assert f.shape == (128, 136, 3) and (from_process(f, 130, 97, False) == frame).all()
     _, m_small = to_process(frame, mask, (64, 48, True))
     assert m_small.any(), "a thin stroke must survive shrinking the mask"
+    corner = np.zeros((97, 130), bool)
+    corner[90:, 120:] = True  # overlay touching the bottom-right edge
+    f, m = to_process(frame, corner, process_size(130, 97, 450_000))
+    assert m[97:, :].any() and m[:, 130:].any(), "the overlay mirrored into the padding must stay masked"
+    assert min(process_size(4000, 100, 450_000)[:2]) >= 128
 
 
 def test_propainter_missing_fails_fast(scene, monkeypatch):
