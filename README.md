@@ -14,27 +14,33 @@ and expensive. Goal: an automatic, modular tool that **detects** unwanted overla
 | `video/`  | video team   | Overlay removal from video – uses motion & temporal coherence |
 | `images/` | images team  | Overlay removal from single images (GAN / diffusion inpainting) |
 
-## Video pipeline (plan)
+## Video restoration (plan)
+Scope of `video/`: **restoration only** – watermarks, text and blocking boxes that are static
+or semi-static. Synthetic dirtying and evaluation (mask quality, restoration quality vs. the
+clean source) are owned by other team members.
+
 Key insight: overlays are glued to the **screen**, the scene is glued to the **world**.
 When the camera or objects move, the content hidden behind an overlay shows up in other
 frames – so for video we can recover *real* pixels instead of hallucinating them.
 
-1. **Synthetic data** – take clean videos, burn in random overlays (text, timestamps,
-   boxes, lines, crosshairs, logos) and save the exact masks → free ground truth for
-   training and evaluation.
-2. **Detection (mask per frame)**
-   - Temporal statistics: overlay pixels are static/low-variance while the scene changes.
-   - Optical flow (Farneback → RAFT): pixels whose motion disagrees with the scene motion.
-   - Color / shape priors: saturated marker colors (HSV), Hough lines, rectangles.
-   - Text detector (EasyOCR / PaddleOCR) for captions and timestamps.
-   - User-defined templates (color, shape, text) to choose what to remove.
-3. **Restoration**
-   - Flow-guided temporal propagation: fill masked pixels from neighbouring frames.
-   - Leftover holes: spatial inpainting (OpenCV Telea → LaMa), or a full video
-     inpainting model (ProPainter / E2FGVI).
-4. **Evaluation** – mask IoU for detection; PSNR / SSIM / LPIPS vs. clean reference;
-   temporal consistency (flow warping error) to catch flicker.
-5. **UI** – Gradio app: upload video, pick overlay types, before/after side by side.
+Cascade – each stage only handles what the previous one left behind:
+1. **Detect** – temporal variance, edge persistence, colour/shape priors, OCR text boxes.
+2. **Mask** – threshold, morphology, dilation (3–9 px), temporal smoothing; SAM 2 tracking
+   for overlays that move a little.
+3. **Restore**
+   1. Inverse alpha blending for semi-transparent watermarks (Dekel et al., CVPR 2017).
+   2. Copy real pixels from aligned neighbouring frames (homography / optical flow).
+   3. Flow-guided video inpainting (ProPainter / E2FGVI) for the remainder.
+   4. Spatial inpainting (LaMa) or video diffusion for holes never revealed.
+4. **Output** – clean video + per-frame mask + confidence map (restored / copied / hallucinated).
+
+| Module (`video/src/`) | In → out |
+|---|---|
+| `io.py` | video file ↔ frame array; mask read/write |
+| `detect.py` | frames → per-pixel overlay score |
+| `mask.py` | score → clean, dilated, temporally stable binary mask |
+| `restore.py` | frames + mask → clean frames + confidence map |
+| `pipeline.py` | CLI: `clean.py in.mp4 --types text,logo,block -o out.mp4` |
 
 ## Setup
 ```bash
