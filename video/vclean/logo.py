@@ -1,5 +1,7 @@
 """A known logo: find it in the video, and compute the background back under it.
 
+Frozen, not wired into clean.py: see video/STATUS.md, task 6א, for why.
+
 When the user has the logo itself (a PNG, ideally with transparency), two things that
 otherwise need camera motion work on a static camera too:
 
