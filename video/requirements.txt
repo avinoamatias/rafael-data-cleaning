@@ -1,5 +1,5 @@
 numpy
-opencv-python
+opencv-python-headless
 av
 scikit-image
 torch
@@ -8,3 +8,4 @@ lpips
 easyocr
 gradio
 tqdm
+pytest

@@ -34,13 +34,16 @@ Cascade – each stage only handles what the previous one left behind:
    4. Spatial inpainting (LaMa) or video diffusion for holes never revealed.
 4. **Output** – clean video + per-frame mask + confidence map (restored / copied / hallucinated).
 
-| Module (`video/src/`) | In → out |
+| Module (`video/vclean/`) | In → out |
 |---|---|
-| `io.py` | video file ↔ frame array; mask read/write |
-| `detect.py` | frames → per-pixel overlay score |
+| `videoio.py` | video file / frame folder ↔ frame array; masks (PNG folder, single PNG, mask video) |
+| `align.py` | homography between any two frames: ORB, optical-flow fallback, chaining, ECC refinement |
+| `detect.py` | frames → overlay score (screen-fixed vs world-fixed motion test) → mask |
 | `mask.py` | score → clean, dilated, temporally stable binary mask |
-| `restore.py` | frames + mask → clean frames + confidence map |
-| `pipeline.py` | CLI: `clean.py in.mp4 --types text,logo,block -o out.mp4` |
+| `restore.py` | frames + mask → clean frames + confidence map (copy from frames, then inpaint) |
+| `../clean.py` | CLI: `python video/clean.py dirty.mp4 --mask masks/ -o clean.mp4 --save-confidence conf.mp4` |
+
+Tests: `python -m pytest video/tests` (tiny in-memory arrays, no data files).
 
 ## Setup
 ```bash

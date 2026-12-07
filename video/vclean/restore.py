@@ -1,0 +1,193 @@
+"""Restoring the pixels under an overlay mask.
+
+The cascade prefers real pixels to invented ones, because the output is used to
+train models:
+
+  1. temporal_fill  copy the hidden background from neighbouring frames in which
+                    it is visible, after aligning them to this frame (camera motion).
+  2. inpaint_spatial  fill what no frame ever revealed from the surrounding pixels
+                    (OpenCV Telea now; LaMa / ProPainter plug in here later).
+
+Every output pixel is labelled in a confidence map (see Confidence).
+"""
+from __future__ import annotations
+
+import time
+import warnings
+from dataclasses import dataclass, field
+from enum import IntEnum
+
+import cv2
+import numpy as np
+
+from .align import Aligner, warp_to
+
+
+class Confidence(IntEnum):
+    ORIGINAL = 0      # untouched input pixel
+    RESTORED = 1      # recovered exactly (alpha inversion of a semi-transparent overlay) - planned
+    COPIED = 2        # real pixel copied from another frame
+    HALLUCINATED = 3  # invented by an inpainting model
+
+
+# BGR colours for visualising a confidence map
+CONFIDENCE_COLOURS = {
+    Confidence.RESTORED: (255, 140, 0),
+    Confidence.COPIED: (0, 200, 0),
+    Confidence.HALLUCINATED: (0, 0, 255),
+}
+
+
+@dataclass
+class RestoreStats:
+    masked_px: int = 0
+    copied_px: int = 0
+    hallucinated_px: int = 0
+    seconds: dict = field(default_factory=dict)
+
+    def summary(self) -> str:
+        total = max(self.masked_px, 1)
+        timing = ", ".join(f"{k} {v:.1f}s" for k, v in self.seconds.items())
+        return (f"masked pixels: {self.masked_px:,} | copied from other frames: "
+                f"{100 * self.copied_px / total:.1f}% | invented: "
+                f"{100 * self.hallucinated_px / total:.1f}% | {timing}")
+
+
+def _offsets(window: int):
+    """1, -1, 2, -2, ...: try the nearest frames first (least change, best alignment)."""
+    for d in range(1, window + 1):
+        yield d
+        yield -d
+
+
+def _bbox(mask: np.ndarray, pad: int) -> tuple[int, int, int, int]:
+    ys, xs = np.nonzero(mask)
+    h, w = mask.shape
+    return (max(int(xs.min()) - pad, 0), max(int(ys.min()) - pad, 0),
+            min(int(xs.max()) + pad + 1, w), min(int(ys.max()) + pad + 1, h))
+
+
+def temporal_fill(frames: np.ndarray, masks: np.ndarray, aligner: Aligner | None = None,
+                  window: int = 30, votes: int = 5, ring_px: int = 8, ring_tol: float = 12.0,
+                  min_ring_px: int = 30) -> tuple[np.ndarray, np.ndarray]:
+    """Fill masked pixels with real pixels from neighbouring frames.
+
+    For each frame t, neighbours t±1, t±2, ... (up to `window`) are warped onto t.
+    A warped neighbour is used only if it matches frame t on a ring of known
+    pixels around the hole (rejects bad alignment, moving objects, scene cuts).
+    Each hole pixel takes the median of up to `votes` valid candidates.
+
+    Returns (filled frames, bool map of pixels that were filled).
+    """
+    t_count = len(frames)
+    out = frames.copy()
+    filled = np.zeros_like(masks)
+    aligner = aligner or Aligner(frames, masks)
+    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_px + 1, 2 * ring_px + 1))
+
+    for t in range(t_count):
+        hole_full = masks[t]
+        if not hole_full.any():
+            continue
+        x0, y0, x1, y1 = _bbox(hole_full, ring_px + 2)
+        hole = hole_full[y0:y1, x0:x1]
+        crop_shape = hole.shape
+        target = frames[t, y0:y1, x0:x1].astype(np.float32)
+        ring = (cv2.dilate(hole.astype(np.uint8), ring_kernel) > 0) & ~hole
+
+        candidates, uses = [], []
+        count = np.zeros(crop_shape, np.int32)
+        for d in _offsets(window):
+            s = t + d
+            if not 0 <= s < t_count:
+                continue
+            h = aligner.homography(s, t)
+            if h is None:
+                continue
+            warped = warp_to(frames[s], h, crop_shape, (x0, y0)).astype(np.float32)
+            # usable = inside the neighbour's frame and not overlay there
+            usable_src = (~masks[s]).astype(np.uint8)
+            valid = warp_to(usable_src, h, crop_shape, (x0, y0), nearest=True) > 0
+
+            check = ring & valid
+            if check.sum() >= min_ring_px:
+                # exposure may differ between frames: match per-channel gain on the ring
+                gain = (target[check].mean(0) + 1) / (warped[check].mean(0) + 1)
+                warped *= np.clip(gain, 0.8, 1.25)
+                err = np.median(np.abs(warped[check] - target[check]).mean(-1))
+                if err > ring_tol:
+                    continue
+
+            use = valid & hole & (count < votes)
+            if not use.any():
+                continue
+            candidates.append(warped)
+            uses.append(use)
+            count += use
+            if (count[hole] >= votes).all():
+                break
+
+        if not candidates:
+            continue
+        stack = np.stack(candidates)
+        stack[~np.stack(uses)] = np.nan
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN pixels = nothing found
+            median = np.nanmedian(stack, axis=0)
+        got = hole & (count > 0)
+        region = out[t, y0:y1, x0:x1]
+        region[got] = np.clip(np.rint(median[got]), 0, 255).astype(np.uint8)
+        filled[t, y0:y1, x0:x1] = got
+
+    return out, filled
+
+
+def inpaint_spatial(frames: np.ndarray, masks: np.ndarray, radius: int = 5,
+                    method: str = "telea") -> np.ndarray:
+    """Per-frame OpenCV inpainting. Fast, good for thin strokes; blurry for big holes."""
+    flag = cv2.INPAINT_TELEA if method == "telea" else cv2.INPAINT_NS
+    out = frames.copy()
+    for t in range(len(frames)):
+        if masks[t].any():
+            out[t] = cv2.inpaint(frames[t], masks[t].astype(np.uint8) * 255, radius, flag)
+    return out
+
+
+def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", window: int = 30,
+            spatial: str = "telea") -> tuple[np.ndarray, np.ndarray, RestoreStats]:
+    """Run the cascade. method: 'temporal' (copy, then inpaint the rest) or 'spatial' (inpaint only).
+
+    Returns (restored frames, confidence map, stats).
+    """
+    stats = RestoreStats(masked_px=int(masks.sum()))
+    confidence = np.zeros(masks.shape, np.uint8)
+    out = frames
+    remaining = masks.copy()
+
+    if method == "temporal":
+        start = time.time()
+        out, filled = temporal_fill(out, masks, window=window)
+        confidence[filled] = Confidence.COPIED
+        remaining &= ~filled
+        stats.copied_px = int(filled.sum())
+        stats.seconds["temporal"] = time.time() - start
+    elif method != "spatial":
+        raise ValueError(f"unknown method {method!r}")
+
+    if remaining.any():
+        start = time.time()
+        out = inpaint_spatial(out, remaining, method=spatial)
+        confidence[remaining] = Confidence.HALLUCINATED
+        stats.hallucinated_px = int(remaining.sum())
+        stats.seconds["spatial"] = time.time() - start
+
+    return out, confidence, stats
+
+
+def visualise_confidence(frames: np.ndarray, confidence: np.ndarray, alpha: float = 0.6) -> np.ndarray:
+    """Tint restored pixels: green = copied, orange = restored, red = invented."""
+    vis = frames.astype(np.float32).copy()
+    for code, colour in CONFIDENCE_COLOURS.items():
+        sel = confidence == code
+        vis[sel] = (1 - alpha) * vis[sel] + alpha * np.array(colour, np.float32)
+    return vis.astype(np.uint8)

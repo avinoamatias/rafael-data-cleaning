@@ -1,0 +1,94 @@
+"""Unit tests on tiny in-memory arrays (no video files needed).
+
+Fixture: a textured scene panned across by the camera, with a black square that
+stays fixed on screen - the simplest case the pipeline must get right.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from vclean.detect import detect_overlays  # noqa: E402
+from vclean.mask import clean_mask, fill_holes, temporal_smooth  # noqa: E402
+from vclean.restore import Confidence, restore  # noqa: E402
+from vclean.videoio import read_masks, read_video, write_masks, write_video  # noqa: E402
+
+H, W, T, STEP = 96, 128, 16, 3
+BOX = (slice(40, 60), slice(50, 74))
+
+
+@pytest.fixture(scope="module")
+def scene():
+    rng = np.random.default_rng(0)
+    world = cv2.resize(rng.integers(0, 255, (60, 120, 3), np.uint8), (W + T * STEP, H),
+                       interpolation=cv2.INTER_CUBIC)
+    clean = np.stack([world[:, t * STEP:t * STEP + W] for t in range(T)])
+    masks = np.zeros((T, H, W), bool)
+    masks[:, BOX[0], BOX[1]] = True
+    dirty = clean.copy()
+    dirty[masks] = 0
+    return clean, dirty, masks
+
+
+def test_temporal_fill_recovers_real_pixels(scene):
+    clean, dirty, masks = scene
+    out, conf, stats = restore(dirty, masks, method="temporal", window=12)
+    copied = conf == Confidence.COPIED
+    assert copied[masks].mean() > 0.95, stats.summary()
+    err = np.abs(out.astype(int) - clean.astype(int))[copied].mean()
+    assert err < 6, f"mean abs error on copied pixels {err:.1f}"
+    assert (conf[~masks] == Confidence.ORIGINAL).all()
+    assert (out[~masks] == dirty[~masks]).all(), "pixels outside the mask must be untouched"
+
+
+def test_spatial_only_marks_everything_invented(scene):
+    _, dirty, masks = scene
+    _, conf, _ = restore(dirty, masks, method="spatial")
+    assert (conf[masks] == Confidence.HALLUCINATED).all()
+
+
+def test_detects_screen_fixed_box(scene):
+    _, dirty, masks = scene
+    found, infos = detect_overlays(dirty)
+    assert infos[0]["camera_moves"]
+    box = masks[0]
+    coverage = (found[0] & box).sum() / box.sum()
+    assert coverage > 0.98, f"only {coverage:.0%} of the box detected"
+    # the mask is dilated on purpose; nothing beyond that margin may be flagged
+    near = cv2.dilate(box.astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
+    assert not (found[0] & ~near).any(), "false detections away from the box"
+
+
+def test_fill_holes_and_clean_mask():
+    ring = np.zeros((30, 30), bool)
+    ring[5:25, 5] = ring[5:25, 24] = ring[5, 5:25] = ring[24, 5:25] = True
+    assert fill_holes(ring)[15, 15]
+    speck = np.zeros((30, 30), bool)
+    speck[2, 2] = True
+    assert not clean_mask(speck, dilate_px=0).any()
+
+
+def test_temporal_smooth_removes_single_frame_flicker():
+    masks = np.zeros((7, 4, 4), bool)
+    masks[:, 1, 1] = True
+    masks[3, 1, 1] = False  # one-frame dropout
+    masks[3, 2, 2] = True  # one-frame false alarm
+    smooth = temporal_smooth(masks, radius=1)
+    assert smooth[:, 1, 1].all() and not smooth[:, 2, 2].any()
+
+
+def test_video_and_mask_roundtrip(tmp_path, scene):
+    clean, _, masks = scene
+    write_video(tmp_path / "v.mp4", clean, 25, lossless=True)
+    frames, fps = read_video(tmp_path / "v.mp4")
+    assert frames.shape == clean.shape and fps == pytest.approx(25)
+    write_masks(tmp_path / "m", masks)
+    assert (read_masks(tmp_path / "m", T, (H, W)) == masks).all()
+    cv2.imwrite(str(tmp_path / "one.png"), masks[0].astype(np.uint8) * 255)
+    assert read_masks(tmp_path / "one.png", T, (H, W)).shape == (T, H, W)
