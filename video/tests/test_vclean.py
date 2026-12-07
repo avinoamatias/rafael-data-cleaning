@@ -268,6 +268,48 @@ def test_load_inpainter_instantiates_a_class(tmp_path):
     assert type(model).__name__ == "Backend" and callable(model)
 
 
+def _fixer_available() -> bool:
+    from vclean import mask_repair_fill
+    try:
+        mask_repair_fill.dirty_images_dir()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+@pytest.mark.skipif(not _fixer_available(), reason="clone dirty-images next to this repo (the images team's fixer)")
+def test_images_team_fixer_as_the_fill_stage(monkeypatch):
+    from vclean import mask_repair_fill
+    monkeypatch.setenv("MASK_REPAIR_BACKEND", "opencv")  # no weights needed
+    rng = np.random.default_rng(0)
+    still = np.repeat(cv2.GaussianBlur(rng.integers(0, 255, (1, H, W, 3), np.uint8)[0], (0, 0), 3)[None],
+                      T, axis=0)
+    masks = np.zeros((T, H, W), bool)
+    masks[:, BOX[0], BOX[1]] = True
+    for name, dirt in (("Opaque", 0), ("Text", 255)):
+        dirty = still.copy()
+        dirty[masks] = dirt
+        model = load_inpainter(f"vclean.mask_repair_fill:{name}")
+        out, conf, stats = restore(dirty, masks, inpainter=model)
+        assert (out[~masks] == dirty[~masks]).all(), "pixels outside the mask must be untouched"
+        assert (conf[masks] == Confidence.HALLUCINATED).all()
+        assert model.runs == 1, "a static view is filled once"
+        err = np.abs(out.astype(int) - still.astype(int))[masks].mean()
+        assert err < np.abs(dirty.astype(int) - still.astype(int))[masks].mean() / 3
+        assert any("images team's fixer (opencv" in n for n in stats.notes)
+    # a semi-transparent watermark reaches the fixer's own computing back (their synthetic case)
+    from mask_repair.smoke_test import make_synthetic_case
+    truth, dirty, class_map = make_synthetic_case(240, 540)
+    mark = class_map == 3
+    dirty[class_map != 3] = truth[class_map != 3]  # the watermark only
+    model = mask_repair_fill.Watermark()
+    out = model(dirty, mark.astype(np.uint8) * 255)
+    assert (out[~mark] == dirty[~mark]).all()
+    err = np.abs(out.astype(int) - truth.astype(int))[mark].mean()
+    assert err < np.abs(dirty.astype(int) - truth.astype(int))[mark].mean() / 2
+    assert model.totals["wm_inverted"] > 0 and "computed back" in model.summary()
+
+
 def test_fill_holes_and_clean_mask():
     ring = np.zeros((30, 30), bool)
     ring[5:25, 5] = ring[5:25, 24] = ring[5, 5:25] = ring[24, 5:25] = True

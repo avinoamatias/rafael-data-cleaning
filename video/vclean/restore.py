@@ -287,6 +287,8 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
             n = int(np.count_nonzero(hole.any(axis=(1, 2))))
             stats.notes.append(f"inpainter: {runs} model runs for {n} frames with pixels left to fill "
                                "(the others reuse a fill: same hole, same surroundings)")
+            if callable(getattr(inpainter, "summary", None)):  # e.g. vclean/mask_repair_fill.py
+                stats.notes.append(inpainter.summary())
         elif fill == "propainter":
             # neighbouring frames help ProPainter; their overlay stays marked, so it is not copied in
             lo, hi = max(sel.start - propainter.context, 0), min(sel.stop + propainter.context, len(frames))

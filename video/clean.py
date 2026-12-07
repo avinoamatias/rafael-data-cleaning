@@ -11,7 +11,9 @@ Examples
   # fill what no frame revealed with ProPainter (GPU; needs PROPAINTER_DIR, see vclean/propainter.py)
   python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --fill propainter
 
-  # ... or with a single-image model, e.g. the images team's fixer (see vclean/inpainter.py)
+  # ... or with a single-image model (see vclean/inpainter.py), e.g. the images team's fixer
+  # (../dirty-images/mask_repair; one class per type: Opaque, Text, Watermark; vclean/mask_repair_fill.py)
+  python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --inpainter vclean.mask_repair_fill:Text
   python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --inpainter path/to/fixer.py:fill
 
 Outputs: the cleaned video, and optionally the mask used and a confidence map

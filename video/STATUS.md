@@ -11,7 +11,7 @@
 1. לצרף לסשן את `aviadhadad1234-hash/dirty-images` (כלי `add_repo`) ולשכפל אותו **לצד** המאגר הזה, כלומר ל-`../dirty-images`. הסקריפטים, הבדיקות והממשק מחפשים אותו שם.
 2. `python -m venv .venv && .venv/bin/pip install numpy opencv-python-headless pytest scipy scikit-image gradio`. ‏ffmpeg כבר מותקן במערכת.
 3. למתקן: `.venv/bin/pip install torch onnxruntime`. את torch מתקינים **מ-PyPI**: ‏download.pytorch.org חסום בסביבה הזו (403). המשקלות של LaMa (כ-200MB) יורדים לבד מ-github.com בהרצה הראשונה, או מקובץ מקומי דרך `LAMA_MODEL`.
-4. `.venv/bin/python -m pytest video/tests`: אמור לצאת 26 עוברות ו-1 מדולגת (ProPainter, בלי GPU).
+4. `.venv/bin/python -m pytest video/tests`: אמור לצאת 27 עוברות ו-1 מדולגת (ProPainter, בלי GPU). בדיקת המתקן מדולגת אם `../dirty-images` חסר.
 
 **מה המתקן מצפה לקבל** (`mask_repair/README.md`, ‏`INTERFACE.md`):
 - הקריאה: `ImageRepairPipeline(LamaBackend()).repair(dirty_bgr, class_mask)`.
@@ -22,8 +22,8 @@
 **מה יש אצלנו:** `--inpainter` ב-`clean.py` (`vclean/inpainter.py`), שמקבל פונקציה מהצורה (פריים BGR uint8, מסיכה 0/255) → פריים. מחלקה נבנית בלי ארגומנטים. הקריאה מגיעה רק אחרי ההעתקה מפריימים אחרים והחישוב לאחור שלנו, ולכן החור שהיא מקבלת הוא רק מה שנשאר. פיקסלי החור עדיין מלוכלכים (כפי שבאו מהסרטון), ומה שמסביבם כבר שוחזר. במצלמה נייחת המילוי נשמר לפריימים הבאים כל עוד הסביבה לא משתנה, כך שהמודל רץ פעם אחת לכ-250 פריימים.
 
 **הצעדים:**
-1. עטיפה קצרה (למשל `video/vclean/mask_repair_fill.py`): מוסיפה את `../dirty-images` ל-`sys.path`, ובונה פעם אחת `ImageRepairPipeline`. היא חושפת שלוש מחלקות, אחת לכל סוג: `Opaque` → 1, `Text` → 2, `Watermark` → 3. כל אחת הופכת את המסיכה 0/255 למפת סוגים. את ה-backend בוחרים במשתנה סביבה (למשל `MASK_REPAIR_BACKEND=lama|opencv`), כי `--inpainter` בונה מחלקה בלי ארגומנטים. את הסוג של כל סרטון אנחנו יודעים מהתיקייה: text, big או watermark.
-2. בדיקה ב-`video/tests` עם backend של `opencv`, שמדולגת אם `../dirty-images` חסר. בדיקה של החיבור על סרטון אחד עם `--max-frames 30`.
+1. **גמור (8/12):** עטיפה קצרה (`video/vclean/mask_repair_fill.py`): מוסיפה את `../dirty-images` ל-`sys.path`, ובונה פעם אחת `ImageRepairPipeline`. היא חושפת שלוש מחלקות, אחת לכל סוג: `Opaque` → 1, `Text` → 2, `Watermark` → 3. כל אחת הופכת את המסיכה 0/255 למפת סוגים. את ה-backend בוחרים במשתנה סביבה (למשל `MASK_REPAIR_BACKEND=lama|opencv`), כי `--inpainter` בונה מחלקה בלי ארגומנטים. את הסוג של כל סרטון אנחנו יודעים מהתיקייה: text, big או watermark.
+2. **גמור (8/12):** בדיקה ב-`video/tests` עם backend של `opencv`, שמדולגת אם `../dirty-images` חסר. בדיקה של החיבור על סרטון אחד עם `--max-frames 30`.
 3. הרצה על ששת הסרטונים בשלוש גרסאות: (א) כמו היום, עם OpenCV; (ב) העתקה וחישוב לאחור שלנו, ואחריהם המתקן (`--inpainter`); (ג) המתקן לבד על כל פריים (`--method spatial --inpainter ...`), כקו בסיס. בסימן מים כדאי גם (ד): `--no-alpha` עם המתקן, כי הוא מחשב לאחור בעצמו.
 4. ציון. **חדש:** צוות הלכלוך הוסיף מעריך **לווידאו**, `evaluate_video.py` (commit `3d9c864` ב-dirty-images). הוא נותן ציון לכל פריים, מהמעריך של הקטגוריה, ובנוסף מדדי זמן: הבהוב ו-warping error. הוא קורא `<cleaned>/<category>/<static|moving>/cleaned.mp4`. לפני שמסיקים ממנו מסקנות, לשאול את המשתמש אם זה המדד הרשמי. אם כן, הוא מחליף את `export_for_eval.py` + `evaluate.py` שהשתמשנו בהם עד עכשיו, וגם פותר את השאלה הפתוחה "על מה מחכים" (מדד לכל פריים).
 5. לעדכן את המסמך הזה ואת מסמך המחקר (למטה), ולדחוף.
@@ -182,7 +182,7 @@
 
 ```bash
 python -m venv .venv && .venv/bin/pip install numpy opencv-python-headless pytest   # וגם ffmpeg במערכת, לפלט --lossless
-.venv/bin/python -m pytest video/tests          # 26 בדיקות; בדיקת ProPainter מדולגת בלי PROPAINTER_DIR
+.venv/bin/python -m pytest video/tests          # 28 בדיקות; ProPainter מדולגת בלי PROPAINTER_DIR, המתקן בלי ../dirty-images
 ```
 
 הסרטונים של צוות הלכלוך נמצאים במאגר הפרטי `aviadhadad1234-hash/dirty-images`, שלמשתמש יש אליו הרשאת קריאה. בצ'אט מצרפים אותו לסשן ומשכפלים לצד המאגר הזה. בתוכו: `videos/<text|watermark|big>/<static|moving>/`, ובכל תיקייה `dirty.mp4`, `clean.mp4` ו-`mask.png` (מסיכה אחת לכל הפריימים). שאר המאגר (`evaluate.py`, `detection/`, `dataset/`) שייך לצוותים האחרים.
@@ -214,7 +214,7 @@ D=../dirty-images/videos/text/moving
 - לקח: מסיכה גדולה מהלכלוך מורידה את ההעתקה. מברשת עבה שכיסתה פי 2.5 מהבלוק הורידה את ההעתקה בתוכו מ-61% ל-11%, כי צריך יותר תנועת מצלמה כדי שפריים יראה מה מאחוריה. לכן המברשת דקה, וכתוב בממשק לצייר צמוד.
 - מגבלה: סרטון mp4v (כמו של צוות הלכלוך) לא מוצג בתצוגה המקדימה אחרי העלאה ידנית, כי הדפדפן לא מפענח mp4v. מהדוגמאות הוא כן מוצג, כי Gradio ממיר אותו. העיבוד עצמו לא מושפע.
 
-**מילוי במודל לתמונה בודדת** (המתקן של צוות התמונות כשיגיע, משימה 6): `--inpainter path/file.py:name` במקום `--fill`. אם המודל צריך `torch`: ‏download.pytorch.org חסום בקונטיינר, אז `pip install torch` מ-PyPI (גרסת CUDA, כ-5GB, עובדת גם על CPU).
+**מילוי במודל לתמונה בודדת** (משימה 6): `--inpainter path/file.py:name` במקום `--fill`. המתקן של צוות התמונות: `--inpainter vclean.mask_repair_fill:<Opaque|Text|Watermark>` לפי סוג הסרטון (big, text, watermark), עם `MASK_REPAIR_BACKEND=lama|lama-fast|migan|opencv` (ברירת מחדל lama), `MASK_REPAIR_DEVICE` ו-`MASK_REPAIR_FIT` (exact). הוא מחפש את dirty-images ב-`../dirty-images` או ב-`DIRTY_IMAGES_DIR`. בסוף ההרצה יש שורה עם מספר ההרצות שלו, ובסימן מים כמה חלקים הוא חישב לאחור וכמה מילא. LaMa על CPU: כ-1.6 שניות להרצה על 640×360. אם המודל צריך `torch`: ‏download.pytorch.org חסום בקונטיינר, אז `pip install torch` מ-PyPI (גרסת CUDA, כ-5GB, עובדת גם על CPU).
 
 ProPainter: הוראות ב-`README.md` וב-`vclean/propainter.py`, עם משתני הסביבה `PROPAINTER_DIR` ו-`PROPAINTER_PYTHON`.
 
@@ -257,6 +257,7 @@ ProPainter: הוראות ב-`README.md` וב-`vclean/propainter.py`, עם משת
 | `0862d06` | `--detector-threshold`: הסתברויות מהגלאי נחתכות בסף של הגלאי עצמו (מאפיין `threshold`), לא תמיד ב-0.5 (משימה 10) |
 | `7f2c393` | משימה 6א הוקפאה: בנתונים של צוות הלכלוך אין לוגו קבוע, וחישוב לאחור בלי תנועה לא עוקף את OpenCV בסימן המים הנייח |
 | אחרי `7f2c393` | העברה לצ'אט הבא: סעיף "לצ'אט הבא: מתחילים כאן"; המתקן הגיע (`mask_repair/`); מעריך וגלאי לווידאו ב-dirty-images |
+| (8/12) | `vclean/mask_repair_fill.py`: המתקן של צוות התמונות כשלב המילוי (`--inpainter vclean.mask_repair_fill:Text` וכו'), עם בדיקה (משימה 6) |
 
 ## תוצאות על הסרטונים של צוות הלכלוך
 
