@@ -6,6 +6,8 @@
 #   video/scripts/run_fixer_compare.sh               # all versions, then the evaluator
 #   VERSIONS="telea fixer" video/scripts/run_fixer_compare.sh
 #   MASK_REPAIR_BACKEND=opencv video/scripts/run_fixer_compare.sh   # quick check, no weights
+#   OUT=outputs/fixer_d1 EXTRA="--mask-dilate 1" VERSIONS="telea fixer" video/scripts/run_fixer_compare.sh
+#                                                   # extra clean.py options for every run
 #
 # Versions (every one with the true mask, --lossless):
 #   telea          copy from other frames + compute back, then OpenCV for the rest
@@ -26,6 +28,7 @@ PY=${PY:-.venv/bin/python}
 VERSIONS=${VERSIONS:-"telea fixer fixer_only fixer_noalpha"}
 CATEGORIES=${CATEGORIES:-"text big watermark"}
 CAMERAS=${CAMERAS:-"static moving"}
+read -r -a extra <<< "${EXTRA:-}"  # extra clean.py options, the same for every run
 export MASK_REPAIR_BACKEND=${MASK_REPAIR_BACKEND:-lama}
 export PYTHONDONTWRITEBYTECODE=1  # write nothing into the dirtying team's repo
 
@@ -41,7 +44,7 @@ for version in $VERSIONS; do
       [ -f "$dst/cleaned.mp4" ] && { echo "skip $version $cat/$cam (done)"; continue; }
       mkdir -p "$dst"
       args=("$src/dirty.mp4" --mask "$src/mask.png" -o "$dst/cleaned.mp4" --lossless
-            --save-confidence-raw "$dst/conf.npy")
+            --save-confidence-raw "$dst/conf.npy" ${extra[@]+"${extra[@]}"})
       case $version in
         telea)         args+=(--fill telea) ;;
         fixer)         args+=(--category "$cat") ;;
