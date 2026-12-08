@@ -422,6 +422,13 @@ def test_video_and_mask_roundtrip(tmp_path, scene):
     assert len(read_masks(tmp_path / "m", T - 4, (H, W), allow_extra=True)) == T - 4
 
 
+def test_lossless_without_ffmpeg_fails_instead_of_writing_lossy(tmp_path, scene, monkeypatch):
+    monkeypatch.setattr("vclean.videoio.shutil.which", lambda name: None)
+    with pytest.raises(RuntimeError, match="ffmpeg"):
+        write_video(tmp_path / "v.mp4", scene[0], 25, lossless=True)
+    write_video(tmp_path / "lossy.mp4", scene[0], 25)  # without --lossless, OpenCV's writer still does
+
+
 def _as_folders(tmp_path, frames, masks):
     write_video(tmp_path / "in", frames, 25)  # PNG folder: lossless, exact frame count
     write_masks(tmp_path / "masks", masks)

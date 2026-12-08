@@ -9,7 +9,7 @@ on the GPU (MASK_REPAIR_DEVICE=cuda) with LaMa's weights downloaded into the ima
 Everything else (alignment, copying, caption detection) is OpenCV/numpy on the container's CPUs.
 
 --args       clean.py's arguments, without the input and -o (added here)
---masks      a zip of a mask folder (PNG per frame), given to clean.py as --mask
+--masks      a mask for clean.py's --mask: one PNG, or a zip of a mask folder (PNG per frame)
 --out        local folder for the outputs (default outputs/modal/<name of the video>):
              cleaned.mp4, conf.npy (raw confidence), masks.zip (with --save-masks), log.txt
 --gpu        T4 (default), L4, A10G, A100, ... (modal.com/docs/guide/gpu)
@@ -29,6 +29,7 @@ LAMA_URL = "https://github.com/enesmsahin/simple-lama-inpainting/releases/downlo
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
+    .apt_install("ffmpeg")  # videoio.py writes through ffmpeg (--lossless needs it)
     .pip_install("numpy", "opencv-python-headless", "av", "scikit-image", "scipy", "torch", "tqdm")
     .run_commands("mkdir -p /models", f"python -c \"import torch; torch.hub.download_url_to_file('{LAMA_URL}', "
                   "'/models/big-lama.pt', progress=False)\"")
@@ -41,8 +42,8 @@ app = modal.App("video-clean", image=image)
 
 
 @app.function(gpu="T4", cpu=8, memory=16384, timeout=3 * 3600)
-def clean(video: bytes, name: str, args: list[str], masks_zip: bytes | None = None, env: dict | None = None,
-          save_masks: bool = False) -> dict[str, bytes]:
+def clean(video: bytes, name: str, args: list[str], masks: tuple[str, bytes] | None = None,
+          env: dict | None = None, save_masks: bool = False) -> dict[str, bytes]:
     import io
     import subprocess
     import time
@@ -55,9 +56,14 @@ def clean(video: bytes, name: str, args: list[str], masks_zip: bytes | None = No
     src.write_bytes(video)
     argv = ["python", "/app/video/clean.py", str(src), "-o", str(out / "cleaned.mp4"),
             "--save-confidence-raw", str(out / "conf.npy"), *args]
-    if masks_zip is not None:
-        zipfile.ZipFile(io.BytesIO(masks_zip)).extractall(work / "masks")
-        argv += ["--mask", str(work / "masks")]
+    if masks is not None:
+        mask_name, data = masks
+        if mask_name.endswith(".zip"):
+            zipfile.ZipFile(io.BytesIO(data)).extractall(work / "masks")
+            argv += ["--mask", str(work / "masks")]
+        else:
+            (work / mask_name).write_bytes(data)
+            argv += ["--mask", str(work / mask_name)]
     if save_masks:
         argv += ["--save-mask", str(work / "saved_masks")]
     gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
@@ -89,7 +95,7 @@ def main(input: str, args: str = "", out: str = "", masks: str = "", gpu: str = 
     extra = dict(kv.split("=", 1) for kv in env.split(",") if kv)
     fn = clean if gpu == "T4" else clean.with_options(gpu=gpu)
     files = fn.remote(src.read_bytes(), src.name, shlex.split(args),
-                      Path(masks).read_bytes() if masks else None, extra, save_masks)
+                      (Path(masks).name, Path(masks).read_bytes()) if masks else None, extra, save_masks)
     for name, data in files.items():
         (dst / name).write_bytes(data)
     log = files["log.txt"].decode()

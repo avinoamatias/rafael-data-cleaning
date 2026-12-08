@@ -133,6 +133,8 @@ class VideoWriter:
 
     def _open(self, h: int, w: int) -> None:
         if not shutil.which("ffmpeg"):
+            if self.lossless:  # OpenCV's writer is lossy: the output would differ outside the mask too
+                raise RuntimeError("lossless output needs ffmpeg on the PATH (apt install ffmpeg)")
             self._cv = cv2.VideoWriter(str(self.path), cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (w, h))
             return
         if self.lossless:
