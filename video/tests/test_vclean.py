@@ -382,7 +382,7 @@ def test_images_team_fixer_as_the_fill_stage(monkeypatch):
 
 
 def test_fill_holes_and_clean_mask():
-    ring = np.zeros((30, 30), bool)
+    ring = np.zeros((60, 60), bool)  # a box outline, 9% of the frame
     ring[5:25, 5] = ring[5:25, 24] = ring[5, 5:25] = ring[24, 5:25] = True
     assert fill_holes(ring)[15, 15]
     speck = np.zeros((30, 30), bool)

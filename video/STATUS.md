@@ -327,7 +327,7 @@ MODAL_PROFILE=ambash .venv/bin/modal run video/modal_clean.py --input dirty.mp4 
 
 ```bash
 python -m venv .venv && .venv/bin/pip install numpy opencv-python-headless pytest   # וגם ffmpeg במערכת, לפלט --lossless
-.venv/bin/python -m pytest video/tests          # 49 בדיקות; בדיקת המתקן מדולגת בלי ../dirty-images
+.venv/bin/python -m pytest video/tests          # 52 בדיקות; בדיקת המתקן מדולגת בלי ../dirty-images
 ```
 
 הסרטונים של צוות הלכלוך נמצאים במאגר הפרטי `aviadhadad1234-hash/dirty-images`, שלמשתמש יש אליו הרשאת קריאה. בצ'אט מצרפים אותו לסשן ומשכפלים לצד המאגר הזה. בתוכו: `videos/<text|watermark|big>/<static|moving>/`, ובכל תיקייה `dirty.mp4`, `clean.mp4` ו-`mask.png` (מסיכה אחת לכל הפריימים). שאר המאגר (`evaluate.py`, `detection/`, `dataset/`) שייך לצוותים האחרים.
