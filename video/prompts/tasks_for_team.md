@@ -20,7 +20,7 @@
 
 ```
 Read video_repair/STATUS.md (top section). On the dirtying team's static-camera videos our cleaning is below the
-baseline in two cases: big/static 74.2 vs 76.5 and watermark/static 77.7 vs 82.9 (official evaluate_video.py,
+baseline in two cases: big/static 74.2 vs 76.5 and watermark/static 78.7 vs 82.9 (official evaluate_video.py,
 true mask). With a static camera nothing can be copied from other frames, so this is the fill alone.
 Goal: the best default fill settings per category for a static camera, chosen by the official score only.
 Try, on the three static videos: mask width (--mask-dilate 0/1/2), --fill team vs --fill telea, and the images

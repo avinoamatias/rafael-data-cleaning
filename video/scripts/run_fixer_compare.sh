@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the six videos of the dirtying team with the images team's fixer as the fill stage
 # (task 6 in video/STATUS.md), compare with OpenCV, and score them with the team's
-# video evaluator. Run from the repo root, with dirty-images cloned next to it.
+# video evaluator. Run from anywhere: dirty-images is the repo our folder sits in, or a clone next to our repo.
 #
 #   video/scripts/run_fixer_compare.sh               # all versions, then the evaluator
 #   VERSIONS="telea fixer" video/scripts/run_fixer_compare.sh
@@ -18,13 +18,18 @@
 #   telea_noalpha  copy, then OpenCV: what fixer_noalpha gains from the fixer and what from --no-alpha
 #   fixer_inpaint  as fixer, but the watermark goes to the fixer as text: its LaMa without its unblend
 #
-# Writes outputs/fixer/<version>/<category>/<camera>/{cleaned.mp4,conf.npy,log.txt}, a line per
-# run in outputs/fixer/summary.tsv, and the evaluator's report to outputs/fixer/eval/report.md.
+# Writes video/outputs/fixer/<version>/<category>/<camera>/{cleaned.mp4,conf.npy,log.txt}, a line per
+# run in video/outputs/fixer/summary.tsv, and the evaluator's report to video/outputs/fixer/eval/report.md.
 set -euo pipefail
 
-DIRTY=${DIRTY:-../dirty-images}
-OUT=${OUT:-outputs/fixer}
-PY=${PY:-.venv/bin/python}
+VIDEO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)  # our folder: clean.py, and outputs/ for the results
+# dirty-images: the repo our folder sits in (once merged into it), else a clone next to our repo
+if [ -z "${DIRTY:-}" ]; then
+  DIRTY=$VIDEO/../../dirty-images
+  [ -f "$VIDEO/../mask_repair/repair_pipeline.py" ] && DIRTY=$VIDEO/..
+fi
+if [ -z "${PY:-}" ]; then PY=.venv/bin/python; [ -x "$PY" ] || PY=$(command -v python3); fi
+OUT=${OUT:-$VIDEO/outputs/fixer}
 VERSIONS=${VERSIONS:-"telea fixer fixer_only fixer_noalpha"}
 CATEGORIES=${CATEGORIES:-"text big watermark"}
 CAMERAS=${CAMERAS:-"static moving"}
@@ -56,7 +61,7 @@ for version in $VERSIONS; do
       esac
       echo "== $version $cat/$cam"
       start=$(date +%s)
-      "$PY" video/clean.py "${args[@]}" 2>&1 | grep -v Warning | tee "$dst/log.txt"
+      "$PY" "$VIDEO/clean.py" "${args[@]}" 2>&1 | grep -v Warning | tee "$dst/log.txt"
       secs=$(( $(date +%s) - start ))
       line=$(grep '^masked pixels' "$dst/log.txt" | head -1 | cut -d'|' -f2-4 | tr -s ' ')
       fixer=$(grep "images team's fixer" "$dst/log.txt" | sed 's/^note: //' | head -1 || true)

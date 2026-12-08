@@ -58,8 +58,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-o", "--output", required=True, help="output video (.mp4) or folder for PNG frames")
     p.add_argument("--mask", help="masks: folder of PNGs, a single PNG (static overlay) or a mask video. "
                                   "Omit to detect automatically")
-    p.add_argument("--mask-dilate", type=int, default=2,
-                   help="grow given masks by N px to cover compression halos (default 2)")
+    p.add_argument("--mask-dilate", type=int, default=None,
+                   help="grow given masks by N px to cover compression halos (default 2; 1 for --category "
+                        "watermark, which scored higher with it, 8/12)")
     p.add_argument("--detector", help="single-image overlay detector to run per frame, as module:function "
                                       "or path/file.py:function (frame BGR uint8 -> HxW mask)")
     p.add_argument("--detector-every", type=int, default=5, help="run --detector on every N-th frame (default 5)")
@@ -134,6 +135,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.captions == "temporal" and args.detector:
         print("warning: --detector is not used with --captions temporal (use --captions detector)", file=sys.stderr)
     category = args.category or clip_category(args.input)
+    if args.mask_dilate is None:
+        args.mask_dilate = 1 if category == "watermark" else 2
     if args.fill == "team" and not args.inpainter:
         if category is None:
             print("error: the images team's fixer needs the type of dirt: --category text|big|watermark "
