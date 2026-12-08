@@ -3,14 +3,14 @@
   modal run video/modal_clean.py --input talk.mp4 --args "--captions temporal --category text"
   modal run video/modal_clean.py --input clip.mp4 --args "--mask-dilate 1" --masks clip_masks.zip ...
 
-What runs there: our video/ code and the images team's fixer (../dirty-images/mask_repair, or
-DIRTY_IMAGES_DIR), both copied into the image; nothing is written into their repo. The fixer runs
+What runs there: our code (this folder) and the images team's fixer (dirty-images/mask_repair: the
+repo this folder sits in, else ../dirty-images, or DIRTY_IMAGES_DIR), both copied into the image; nothing is written into their repo. The fixer runs
 on the GPU (MASK_REPAIR_DEVICE=cuda) with LaMa's weights downloaded into the image once.
 Everything else (alignment, copying, caption detection) is OpenCV/numpy on the container's CPUs.
 
 --args       clean.py's arguments, without the input and -o (added here)
 --masks      a mask for clean.py's --mask: one PNG, or a zip of a mask folder (PNG per frame)
---out        local folder for the outputs (default outputs/modal/<name of the video>):
+--out        local folder for the outputs (default outputs/modal/<name of the video>, in this folder):
              cleaned.mp4, conf.npy (raw confidence), masks.zip (with --save-masks), log.txt
 --gpu        T4 (default), L4, A10G, A100, ... (modal.com/docs/guide/gpu)
 --env        extra environment for clean.py, e.g. "MASK_REPAIR_OPTIONS=wm_trim_padded_mask"
@@ -24,7 +24,9 @@ from pathlib import Path
 import modal
 
 HERE = Path(__file__).resolve().parent
-DIRTY = Path(os.environ.get("DIRTY_IMAGES_DIR", HERE.parent.parent / "dirty-images"))
+# dirty-images: the repo this folder sits in (once merged into it), else a clone next to our repo
+DIRTY = Path(os.environ.get("DIRTY_IMAGES_DIR") or next(
+    (p for p in HERE.parents if (p / "mask_repair" / "repair_pipeline.py").is_file()), HERE.parent.parent / "dirty-images"))
 LAMA_URL = "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt"
 
 image = (
@@ -95,7 +97,7 @@ def main(input: str, args: str = "", out: str = "", masks: str = "", gpu: str = 
     import zlib
 
     src = Path(input)
-    dst = Path(out or f"outputs/modal/{src.stem}")
+    dst = Path(out or HERE / "outputs" / "modal" / src.stem)
     dst.mkdir(parents=True, exist_ok=True)
     extra = dict(kv.split("=", 1) for kv in env.split(",") if kv)
     fn = clean if gpu == "T4" else clean.with_options(gpu=gpu)

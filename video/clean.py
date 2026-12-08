@@ -71,8 +71,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--method", choices=["temporal", "spatial"], default="temporal",
                    help="temporal: copy from other frames, then fill the rest (default). "
                         "spatial: fill everything (a baseline, for comparison)")
-    p.add_argument("--no-alpha", action="store_true",
-                   help="do not undo semi-transparent overlays by alpha inversion (on by default with temporal)")
+    p.add_argument("--alpha", action=argparse.BooleanOptionalAction, default=False,
+                   help="compute semi-transparent overlays back by alpha inversion before copying (default off: "
+                        "copying alone scored higher on the dirtying team's moving-camera videos, 8/12)")
     p.add_argument("--fill", choices=FILLS, default="team",
                    help="fill remaining pixels with the images team's fixer (default), or OpenCV telea/ns "
                         "(fast, no model; blurrier on big holes)")
@@ -117,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="RAM for the frames being processed; a longer video is processed in chunks "
                         "of that size, overlapping by --window frames (default 4)")
     p.add_argument("--save-mask", help="folder to write the mask used (PNG per frame)")
-    p.add_argument("--save-confidence", help="video/folder for the confidence visualisation")
+    p.add_argument("--save-confidence", help="video file or folder for the confidence visualisation")
     p.add_argument("--save-confidence-raw", help=".npy file with the raw confidence codes (T,H,W uint8)")
     p.add_argument("--lossless", action="store_true", help="lossless H.264 output (for evaluation)")
     args = p.parse_args(argv)
@@ -217,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
                      if chunk.first <= t < chunk.first + len(frames) - 1}
             aligner = Aligner(frames, masks, steps={**dict.fromkeys(cuts), **steps})
             restored, confidence, stats = restore(frames, masks, method=args.method, window=args.window,
-                                                  fill=args.fill, alpha=not args.no_alpha, first_frame=chunk.first,
+                                                  fill=args.fill, alpha=args.alpha, first_frame=chunk.first,
                                                   targets=range(chunk.keep.start, chunk.keep.stop),
                                                   aligner=aligner, inpainter=inpainter, category=category,
                                                   cuts=cuts, source_margin=args.source_margin,

@@ -558,3 +558,50 @@ def test_a_zoom_over_a_clean_scene_leaves_no_line_along_the_borders():
     mask, info = detect_static_overlay(np.stack(frames), min_positions=0)
     assert info["motion_pairs"] > 0
     assert mask.mean() < 0.02, f"{mask.mean():.1%} of a clean scene masked"
+
+
+def _team_unet_available() -> bool:
+    from vclean import mask_repair_fill
+    try:
+        import segmentation_models_pytorch  # noqa: F401
+        import torch  # noqa: F401
+        mask_repair_fill.dirty_images_dir()
+        return True
+    except (ImportError, FileNotFoundError):
+        return False
+
+
+@pytest.mark.skipif(not _team_unet_available(), reason="needs torch, segmentation_models_pytorch and dirty-images")
+def test_a_unet_of_the_images_team_runs_as_the_detector(tmp_path, monkeypatch):
+    import torch
+    from vclean import mask_repair_fill, team_detector
+
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)  # write nothing into their repo
+    monkeypatch.syspath_prepend(str(mask_repair_fill.dirty_images_dir()))
+    from detection.configs import get_config
+    from detection.model import Detector, save_checkpoint
+
+    monkeypatch.setenv("DIRTY_CHECKPOINTS", str(tmp_path))
+    monkeypatch.setenv("DETECTOR_DEVICE", "cpu")
+    with pytest.raises(FileNotFoundError, match="DIRTY_CHECKPOINTS"):
+        team_detector.TeamUNet("text").threshold
+    torch.manual_seed(0)  # untrained weights: only the plumbing is tested
+    save_checkpoint(tmp_path / "text" / "best.pt", Detector(get_config("text", encoder="resnet18"), pretrained=False),
+                    0.42, {"config": {**get_config("text", encoder="resnet18").to_dict(), "target_class": 2}})
+    detector = team_detector.TeamUNet("text")  # a branch-only config field (type2's target_class) is dropped
+    frames = np.random.default_rng(0).integers(0, 255, (4, H, W, 3), np.uint8)
+    prob = detector(frames[0])
+    assert prob.shape == (H, W) and prob.dtype == np.float32 and 0 <= prob.min() <= prob.max() <= 1
+    masks, info = detect_with_frame_detector(frames, detector, every=2)
+    assert info["threshold"] == pytest.approx(0.42), "the threshold tuned by their team, from the checkpoint"
+    assert masks.shape == (4, H, W) and masks.dtype == bool
+
+
+def test_the_fixer_switches_are_on_by_default_and_none_turns_them_off(monkeypatch):
+    from vclean import mask_repair_fill
+    monkeypatch.delenv("MASK_REPAIR_OPTIONS", raising=False)
+    assert set(mask_repair_fill.settings()[3]) == set(mask_repair_fill.DEFAULT_OPTIONS.split(","))
+    monkeypatch.setenv("MASK_REPAIR_OPTIONS", "none")
+    assert mask_repair_fill.settings()[3] == ()
+    monkeypatch.setenv("MASK_REPAIR_OPTIONS", "wm_thin_strokes")
+    assert mask_repair_fill.settings()[3] == ("wm_thin_strokes",)

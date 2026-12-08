@@ -1,7 +1,8 @@
 """The images team's single-image fixer as the fill stage (--inpainter).
 
 The fixer is `mask_repair/` in the dirtying team's repo (aviadhadad1234-hash/dirty-images),
-expected cloned next to this repo (../dirty-images; else set DIRTY_IMAGES_DIR). It is not
+found in the repo our folder sits in, else cloned next to our repo (../dirty-images), else
+at DIRTY_IMAGES_DIR. It is not
 ours: this module only adapts its interface to ours, and writes nothing into that repo.
 
   theirs:  ImageRepairPipeline(backend).repair(frame BGR, class map)   0 clean, 1 opaque,
@@ -18,8 +19,8 @@ its folder (videos/<text|big|watermark>/...), see CLASS_FOR_CATEGORY.
   MASK_REPAIR_BACKEND  lama (default, their best; slow on CPU), lama-fast, migan, opencv
   MASK_REPAIR_DEVICE   cpu / cuda (default: cuda if available)
   MASK_REPAIR_FIT      exact (default: only pixels in the mask change) or loose
-  MASK_REPAIR_OPTIONS  their opt-in switches to turn on, comma-separated RepairConfig fields
-                       (e.g. wm_thin_strokes,wm_preserve_background); default none
+  MASK_REPAIR_OPTIONS  their opt-in switches to turn on, comma-separated RepairConfig fields; default
+                       DEFAULT_OPTIONS below (all five that helped us), "none" for none
 LaMa's weights (~200MB) download on first use, or come from LAMA_MODEL.
 The pipeline (and the model in it) is built once per process and shared by the classes.
 """
@@ -32,8 +33,22 @@ from pathlib import Path
 
 import numpy as np
 
-DEFAULT_DIR = Path(__file__).resolve().parents[3] / "dirty-images"
+
+
+def _default_dir() -> Path:
+    """dirty-images: the repo our folder sits in (once merged into it), else a clone next to our repo."""
+    here = Path(__file__).resolve().parent
+    for parent in here.parents:
+        if (parent / "mask_repair" / "repair_pipeline.py").is_file():
+            return parent
+    return here.parents[2] / "dirty-images"
+
+
+DEFAULT_DIR = _default_dir()
 CLASS_FOR_CATEGORY = {"big": "Opaque", "text": "Text", "watermark": "Watermark"}
+# their opt-in switches we turn on (8/12: watermark, static camera 40.1 -> 77.7 in the official evaluator;
+# text and blocks unchanged). MASK_REPAIR_OPTIONS replaces the list; "none" turns all of them off.
+DEFAULT_OPTIONS = "translucent_big,wm_thin_strokes,wm_preserve_background,wm_trim_padded_mask,wm_fallback_ns"
 
 _pipelines: dict[tuple, object] = {}
 
@@ -47,7 +62,8 @@ def dirty_images_dir() -> Path:
 
 
 def settings() -> tuple[str, str | None, str, tuple[str, ...]]:
-    options = tuple(sorted(o.strip() for o in os.environ.get("MASK_REPAIR_OPTIONS", "").split(",") if o.strip()))
+    raw = os.environ.get("MASK_REPAIR_OPTIONS", DEFAULT_OPTIONS)
+    options = () if raw.strip().lower() == "none" else tuple(sorted(o.strip() for o in raw.split(",") if o.strip()))
     return (os.environ.get("MASK_REPAIR_BACKEND", "lama"), os.environ.get("MASK_REPAIR_DEVICE") or None,
             os.environ.get("MASK_REPAIR_FIT", "exact"), options)
 

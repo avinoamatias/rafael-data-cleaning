@@ -28,8 +28,9 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "scripts"))
 import clean  # noqa: E402
 import make_demo  # noqa: E402
+from vclean import mask_repair_fill  # noqa: E402
 
-EXAMPLES = Path(os.environ.get("DIRTY_IMAGES_DIR", HERE.parent.parent / "dirty-images")) / "videos"
+EXAMPLES = Path(os.environ.get("DIRTY_IMAGES_DIR", mask_repair_fill.DEFAULT_DIR)) / "videos"
 FILL_CHOICES = {"Images team's fixer": "team", "OpenCV telea (fast, no model)": "telea"}
 
 
@@ -75,7 +76,7 @@ def _save_mask(mask: np.ndarray, size: tuple[int, int], path: Path) -> Path:
     return path
 
 
-def clean_video(video: str, mask: str | np.ndarray | None = None, copy: bool = True, alpha: bool = True,
+def clean_video(video: str, mask: str | np.ndarray | None = None, copy: bool = True, alpha: bool = False,
                 fill: str = "team", max_frames: int | None = None,
                 workdir: str | Path | None = None, category: str | None = None) -> tuple[str, str, str, str]:
     """Clean one video. mask: a PNG path, an array (painted), or None to detect.
@@ -93,8 +94,8 @@ def clean_video(video: str, mask: str | np.ndarray | None = None, copy: bool = T
             "--method", "temporal" if copy else "spatial", "--fill", fill]
     if category:
         args += ["--category", category]
-    if not alpha:
-        args.append("--no-alpha")
+    if alpha:
+        args.append("--alpha")
     if mask_png is not None:
         args += ["--mask", str(mask_png)]
     if max_frames:
@@ -176,7 +177,7 @@ def build_ui():
                                             sources=[], transforms=[])
                 with gr.Accordion("Options", open=False):
                     copy = gr.Checkbox(True, label="Copy hidden pixels from other frames")
-                    alpha = gr.Checkbox(True, label="Compute back semi-transparent watermarks (alpha)")
+                    alpha = gr.Checkbox(False, label="Compute back semi-transparent watermarks (alpha)")
                     fill = gr.Radio(list(fills), value=next(iter(fills)), label="Invent what no frame shows with")
                     max_frames = gr.Number(0, precision=0, label="Only the first N frames (0 = all)")
                 go = gr.Button("Clean", variant="primary")

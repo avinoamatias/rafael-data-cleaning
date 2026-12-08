@@ -1,11 +1,10 @@
+# our code
 numpy
 opencv-python-headless
-av
-scikit-image
-torch
-torchvision
-lpips
-easyocr
-gradio
-tqdm
 pytest
+# the default fill: the images team's fixer, with its own requirements (dirty-images/mask_repair/requirements.txt)
+# optional: the demo UI (app.py), the Modal GPU runner (modal_clean.py), the images team's U-Nets (--detector)
+gradio
+modal[api-proxy-support]
+torch
+segmentation-models-pytorch
