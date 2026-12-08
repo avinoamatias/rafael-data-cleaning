@@ -108,9 +108,21 @@ def detect_static_overlay(frames: np.ndarray, score_threshold: float = 0.35,
     return mask, info
 
 
-def detect_overlays(frames: np.ndarray, window: int | None = None, **kwargs) -> tuple[np.ndarray, list[dict]]:
+def detect_overlays(frames: np.ndarray, window: int | None = None, cuts: list[int] | None = None,
+                    **kwargs) -> tuple[np.ndarray, list[dict]]:
     """Masks for every frame. window=None: one static mask for the whole clip.
-    window=N: detect per block of N frames, for overlays that jump or change now and then."""
+    window=N: detect per block of N frames, for overlays that jump or change now and then.
+    cuts: shot cuts (step t: between frames t and t+1); then every shot is detected on its own
+    (with `window`, blocks within each shot), as an overlay may change at a cut."""
+    if cuts:
+        from .shots import shot_ranges
+        masks = np.zeros(frames.shape[:3], bool)
+        infos = []
+        for shot in shot_ranges(len(frames), cuts):
+            m, i = detect_overlays(frames[shot.start:shot.stop], window=window, **kwargs)
+            masks[shot.start:shot.stop] = m
+            infos += i
+        return masks, infos
     t_count = len(frames)
     aligner = Aligner(frames)
     if window is None or window >= t_count:

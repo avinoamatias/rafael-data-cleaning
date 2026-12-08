@@ -86,7 +86,8 @@ def _offsets(window: int):
 def temporal_fill(frames: np.ndarray, masks: np.ndarray, aligner: Aligner | None = None,
                   window: int = 30, votes: int = 5, ring_px: int = 8, ring_tol: float = 12.0,
                   min_ring_px: int = 30, out: np.ndarray | None = None,
-                  targets: range | None = None) -> tuple[np.ndarray, np.ndarray]:
+                  targets: range | None = None, source_margin: int = 0,
+                  region_px: int = 0) -> tuple[np.ndarray, np.ndarray]:
     """Fill masked pixels with real pixels from neighbouring frames.
 
     For each frame t, neighbours t±1, t±2, ... (up to `window`) are warped onto t.
@@ -99,23 +100,32 @@ def temporal_fill(frames: np.ndarray, masks: np.ndarray, aligner: Aligner | None
 
     Writes into `out` if given (else a copy of `frames`); candidates are always read from `frames`.
     targets: the frames to fill (default all); the others are only copied from.
+    source_margin: a neighbour's pixels this close to its own mask are not copied from either
+    (the faint glow and soft edge of a caption that the mask does not cover); 0 = off.
+    region_px: also cut each region into vertical strips this wide, each checked on its own
+    part of the ring (above and below it): a caption line across a moving person is then not
+    copied whole from a frame where the background matches but the person has moved; 0 = off.
     Returns (filled frames, bool map of pixels that were filled).
     """
     out = frames.copy() if out is None else out
     filled = np.zeros_like(masks)
     aligner = aligner or Aligner(frames, masks)
-    usable = (~masks).astype(np.uint8)
+    if source_margin > 0:
+        disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * source_margin + 1, 2 * source_margin + 1))
+        usable = np.stack([cv2.dilate(m.astype(np.uint8), disk) == 0 for m in masks]).astype(np.uint8)
+    else:
+        usable = (~masks).astype(np.uint8)
     ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_px + 1, 2 * ring_px + 1))
 
     for t in range(len(frames)) if targets is None else targets:
         if masks[t].any():
             _fill_frame(frames, masks, usable, aligner, t, out, filled, window, votes,
-                        ring_kernel, ring_tol, min_ring_px)
+                        ring_kernel, ring_tol, min_ring_px, region_px)
     return out, filled
 
 
 def _fill_frame(frames, masks, usable, aligner, t, out, filled, window, votes,
-                ring_kernel, ring_tol, min_ring_px) -> None:
+                ring_kernel, ring_tol, min_ring_px, region_px: int = 0) -> None:
     """temporal_fill for frame t (writes into out / filled).
 
     Each region (holes closer than about two rings, e.g. the letters of one caption) decides
@@ -133,6 +143,11 @@ def _fill_frame(frames, masks, usable, aligner, t, out, filled, window, votes,
     y1 = int((stats[1:, cv2.CC_STAT_TOP] + stats[1:, cv2.CC_STAT_HEIGHT]).max())
     shape = (y1 - y0, x1 - x0)
     labels, hole = labels[y0:y1, x0:x1], hole[y0:y1, x0:x1]
+    if region_px > 0:  # each region cut into vertical strips, each with its own part of the ring
+        strip = (np.arange(labels.shape[1]) // region_px)[None, :]
+        combo = np.where(labels > 0, labels.astype(np.int64) * (int(strip.max()) + 1) + strip, 0)
+        labels = np.unique(combo, return_inverse=True)[1].reshape(combo.shape)  # 0 stays 0
+        n = int(labels.max()) + 1
     # a region = the hole pixels of one component; its ring = the rest of the component
     # (the component is exactly the hole region grown by the ring kernel)
     hpix = np.flatnonzero(hole)  # flat indices into the crop
@@ -216,7 +231,8 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
             fill: str = "team", propainter: ProPainterOptions | None = None, alpha: bool = True,
             targets: range | None = None, first_frame: int = 0,
             aligner: Aligner | None = None, inpainter: FrameInpainter | None = None, category: str | None = None,
-            ) -> tuple[np.ndarray, np.ndarray, RestoreStats]:
+            cuts: list[int] | None = None, source_margin: int = 0,
+            region_px: int = 0) -> tuple[np.ndarray, np.ndarray, RestoreStats]:
     """Run the cascade.
 
     method: 'temporal' = copy from aligned frames, then `fill` the rest;
@@ -233,6 +249,11 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
             previous one (default: a new one).
     inpainter: a single-image model (frame, mask) -> frame that fills instead of OpenCV
             (inpainter.py). Not together with fill='propainter'. Marked HALLUCINATED too.
+    cuts:   shot cuts (step t: between frames t and t+1, shots.find_cuts) that no stage may cross:
+            no aligning or copying (a given aligner must already have None steps there), no
+            reuse of a fill, no ProPainter run across them. None or [] = one shot (unchanged).
+    source_margin: copy nothing from a neighbour's pixels this close to its own mask (temporal_fill).
+    region_px: check copies per vertical strip of this width (temporal_fill); 0 = per region.
     Returns (restored frames, confidence map, stats of the target frames).
     """
     if fill not in FILLS:
@@ -250,17 +271,25 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
     confidence = np.zeros(masks.shape, np.uint8)
     out = frames.copy()  # the only full copy: every stage below writes into it
 
+    cuts = sorted(set(cuts or []))
     if method == "temporal":
         start = time.time()
-        aligner = aligner or Aligner(frames, masks)
+        aligner = aligner or Aligner(frames, masks, steps=dict.fromkeys(cuts) if cuts else None)
         aligner.prepare()
         stats.seconds["align"] = time.time() - start
-        failed = [t for t in aligner.failed_steps() if t in targets]
+        if not set(cuts) <= set(aligner.failed_steps()):
+            raise ValueError("the aligner must have no step across a shot cut (Aligner(..., steps={cut: None}))")
+        failed = [t for t in aligner.failed_steps() if t in targets and t not in cuts]
+        shown = [t for t in cuts if t in targets]
+        if shown:
+            stats.notes.append(f"shot cuts after frames {', '.join(str(t + first_frame) for t in shown)}: "
+                               "nothing is aligned, copied or reused across them")
         if failed:
             stats.notes.append(f"camera motion not found between frames {_ranges(failed, first_frame)} "
                                "(scene cut or blank frame): no copying across them")
         start = time.time()
-        _, filled = temporal_fill(frames, masks, aligner=aligner, window=window, out=out, targets=targets)
+        _, filled = temporal_fill(frames, masks, aligner=aligner, window=window, out=out, targets=targets,
+                                  source_margin=source_margin, region_px=region_px)
         del aligner
         stats.seconds["temporal"] = time.time() - start
         confidence[filled] = Confidence.COPIED
@@ -291,7 +320,8 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
             inpainter = load_inpainter(f"{__package__}.mask_repair_fill:{CLASS_FOR_CATEGORY[category]}")
         stage = "inpainter" if inpainter is not None else fill
         if inpainter is not None:
-            _, runs = inpaint_frames(out[sel], hole, inpainter, out=out[sel])
+            _, runs = inpaint_frames(out[sel], hole, inpainter, out=out[sel],
+                                     cuts=[t - sel.start for t in cuts if sel.start <= t < sel.stop - 1])
             n = int(np.count_nonzero(hole.any(axis=(1, 2))))
             stats.notes.append(f"inpainter: {runs} model runs for {n} frames with pixels left to fill "
                                "(the others reuse a fill: same hole, same surroundings)")
@@ -300,7 +330,8 @@ def restore(frames: np.ndarray, masks: np.ndarray, method: str = "temporal", win
         elif fill == "propainter":
             # neighbouring frames help ProPainter; their overlay stays marked, so it is not copied in
             lo, hi = max(sel.start - propainter.context, 0), min(sel.stop + propainter.context, len(frames))
-            done = propainter_fill(out[lo:hi], remaining[lo:hi], propainter)
+            done = propainter_fill(out[lo:hi], remaining[lo:hi], propainter,
+                                   cuts=[t - lo for t in cuts if lo <= t < hi - 1])
             out[sel][hole] = done[sel.start - lo:sel.stop - lo][hole]
         else:
             inpaint_spatial(out[sel], hole, method=fill, out=out[sel])

@@ -108,6 +108,26 @@ def detect_with_frame_detector(frames: np.ndarray, detector: FrameDetector, ever
     return masks, info
 
 
+def detect_captions_with_frame_detector(frames: np.ndarray, detector: FrameDetector, cuts: list[int] | None = None,
+                                        threshold: float | None = None, options=None, known: dict | None = None
+                                        ) -> tuple[np.ndarray, dict]:
+    """Captions mode: masks (T,H,W) of the detector's findings that change in time, plus an info dict.
+
+    Rules 2 and 3 above do not fit captions that change every moment: what is found in most
+    frames would cover the whole caption strip in every frame, and the scene veto needs camera
+    motion. Here instead (captions.py) the video is cut into segments at the caption switches and
+    shot cuts, the detector's findings are joined within each segment, and only those in the
+    caption band that switch are kept: text that stays the same all along a shot (printed on a
+    wall) is not a caption and stays.
+    """
+    from .captions import detector_caption_masks
+    threshold = detector_threshold(detector) if threshold is None else float(threshold)
+    masks, info = detector_caption_masks(
+        frames, lambda t: _as_mask(detector(frames[t]), frames.shape[1:3], threshold), cuts, options, known)
+    info["threshold"] = threshold
+    return masks, info
+
+
 def detector_threshold(detector: FrameDetector) -> float:
     """The detector's own score threshold (its `threshold` attribute), else 0.5."""
     value = getattr(detector, "threshold", None)

@@ -73,23 +73,27 @@ def find_propainter(directory: str | None = None) -> Path:
     return path
 
 
-def propainter_fill(frames: np.ndarray, masks: np.ndarray, options: ProPainterOptions | None = None) -> np.ndarray:
+def propainter_fill(frames: np.ndarray, masks: np.ndarray, options: ProPainterOptions | None = None,
+                    cuts: list[int] | None = None) -> np.ndarray:
     """Fill the masked pixels of `frames` (T,H,W,3 BGR uint8) with ProPainter.
 
-    Pixels outside `masks` (T,H,W bool) are returned unchanged.
+    Pixels outside `masks` (T,H,W bool) are returned unchanged. `masks` may change from
+    frame to frame (e.g. captions). cuts: shot cuts (step t: between frames t and t+1); every
+    shot is run on its own, so ProPainter never propagates pixels from one shot into another.
     """
     options = options or ProPainterOptions()
     repo = find_propainter(options.directory)
     out = frames.copy()
-    t_count = len(frames)
-    for start in range(0, t_count, options.chunk):
-        stop = min(start + options.chunk, t_count)
-        if not masks[start:stop].any():
-            continue
-        a, b = max(0, start - options.context), min(t_count, stop + options.context)
-        result = _run(repo, frames[a:b], masks[a:b], options)
-        hole = masks[start:stop]
-        out[start:stop][hole] = result[start - a:stop - a][hole]
+    bounds = [0] + sorted(c + 1 for c in (cuts or []) if 0 <= c < len(frames) - 1) + [len(frames)]
+    for first, end in zip(bounds, bounds[1:]):  # one shot (the whole clip without cuts)
+        for start in range(first, end, options.chunk):
+            stop = min(start + options.chunk, end)
+            if not masks[start:stop].any():
+                continue
+            a, b = max(first, start - options.context), min(end, stop + options.context)
+            result = _run(repo, frames[a:b], masks[a:b], options)
+            hole = masks[start:stop]
+            out[start:stop][hole] = result[start - a:stop - a][hole]
     return out
 
 
@@ -128,6 +132,8 @@ def from_process(frame: np.ndarray, width: int, height: int, scaled: bool) -> np
 
 
 def _run(repo: Path, frames: np.ndarray, masks: np.ndarray, options: ProPainterOptions) -> np.ndarray:
+    if len(frames) == 1:  # a one-frame shot: its flow needs a pair, so give it the frame twice
+        return _run(repo, np.repeat(frames, 2, axis=0), np.repeat(masks, 2, axis=0), options)[:1]
     t_count, height, width = masks.shape
     size = process_size(width, height, options.max_pixels)
     with tempfile.TemporaryDirectory(prefix="propainter_") as tmp:

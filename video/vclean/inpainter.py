@@ -44,19 +44,24 @@ def load_inpainter(spec: str) -> FrameInpainter:
 
 def inpaint_frames(frames: np.ndarray, holes: np.ndarray, inpainter: FrameInpainter,
                    out: np.ndarray | None = None, reuse: bool = True, ring_px: int = 8,
-                   ring_tol: float = 12.0, min_ring_px: int = 30) -> tuple[np.ndarray, int]:
+                   ring_tol: float = 12.0, min_ring_px: int = 30,
+                   cuts: list[int] | None = None) -> tuple[np.ndarray, int]:
     """Fill holes[t] in every frame with `inpainter`. Returns (frames, number of model runs).
 
     Writes into `out` if given (it may be `frames` itself), else into a copy; only pixels
     in `holes` change. reuse: take the last fill for a frame with the same hole whose ring
     of `ring_px` pixels around it differs from the filled frame's by a median of at most
-    `ring_tol` (the defaults of restore.temporal_fill).
+    `ring_tol` (the defaults of restore.temporal_fill). cuts: shot cuts (step t: between frames
+    t and t+1); a fill is never reused across one.
     """
     out = frames.copy() if out is None else out
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_px + 1, 2 * ring_px + 1))
     runs = 0
     last = None  # (hole, ring, ring pixels, filled pixels) of the frame the model filled last
+    after_cut = {c + 1 for c in cuts or ()}
     for t in range(len(out)):
+        if t in after_cut:
+            last = None  # another shot: its background is not this one's
         hole = holes[t]
         if not hole.any():
             continue

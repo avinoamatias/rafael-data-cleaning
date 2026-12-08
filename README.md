@@ -45,7 +45,9 @@ Cascade – each stage only handles what the previous one left behind:
 | `mask.py` | score → clean, dilated, temporally stable binary mask |
 | `restore.py` | frames + mask → clean frames + confidence map (copy from frames, alpha inversion, then fill the rest) |
 | `alpha.py` | semi-transparent overlay: fits opacity + colour per pixel from the copied background, computes the background back from each frame's own pixels |
-| `propainter.py` | runs an external ProPainter clone on what copying left (pads/downscales, chunks long clips) |
+| `propainter.py` | runs an external ProPainter clone on what copying left (pads/downscales, chunks long clips, one shot at a time) |
+| `shots.py` | shot cuts from whole-frame change (`--shot-cuts`): no stage aligns, copies or reuses a fill across a cut |
+| `captions.py` | burned-in captions that change every moment (`--captions temporal\|detector`): one mask per caption, from temporal cues (what switches again and again in one strip, in the captions' colour); text fixed all along a shot stays |
 | `../clean.py` | CLI: `python video/clean.py dirty.mp4 --mask masks/ -o clean.mp4 --save-confidence conf.mp4` |
 | `../app.py` | demo UI (Gradio): upload, mask as PNG / painted / detected, before/after and confidence map |
 
@@ -66,6 +68,18 @@ For the default fill, place the team's `dirty-images` repository next to this on
 ```bash
 python video/clean.py clip.mp4 --mask mask.png --category watermark -o cleaned.mp4
 ```
+
+Captions that change every moment (subtitles), no mask needed; `--fill propainter` works too,
+and `video/notebooks/captions_colab.ipynb` runs this on a Colab GPU:
+
+```bash
+python video/clean.py talk.mp4 --captions temporal --category text -o cleaned.mp4 --save-confidence-raw conf.npy
+python video/scripts/captions_review.py --dirty talk.mp4 --cleaned cleaned.mp4 --confidence conf.npy \
+    -o before_after.mp4 --zoom caption_strip.png
+```
+With `--captions`, each copy is checked per 24 px strip of the caption (`--region-px`), so a
+caption over a moving person is not copied whole from a frame with another pose.
+`--source-margin 3` also leaves out the faint glow around other frames' captions (off by default).
 
 Use `--category text`, `watermark` or `big` (blocks and opaque marks). The CLI reads the
 category from `<category>/<static|moving>/` for the team's clips. Other unlabelled inputs
