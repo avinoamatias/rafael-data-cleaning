@@ -26,14 +26,19 @@ def score_to_mask(score: np.ndarray, threshold: float | None = None) -> np.ndarr
     return binary > 0
 
 
-def fill_holes(mask: np.ndarray) -> np.ndarray:
-    """Fill regions fully enclosed by the mask (e.g. the inside of a detected box outline)."""
+def fill_holes(mask: np.ndarray, max_share: float = 0.25) -> np.ndarray:
+    """Fill regions fully enclosed by the mask (e.g. the inside of a detected box outline).
+    A region larger than `max_share` of the frame is left: an overlay does not enclose most of
+    the picture (a line along the borders would otherwise mask everything)."""
     m = mask.astype(np.uint8)
     h, w = m.shape
     flood = np.pad(m, 1)  # pad so (0,0) is guaranteed background and connected to the border
     cv2.floodFill(flood, np.zeros((h + 4, w + 4), np.uint8), (0, 0), 1)
-    enclosed = flood[1:-1, 1:-1] == 0
-    return mask | enclosed
+    enclosed = (flood[1:-1, 1:-1] == 0).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(enclosed, connectivity=4)
+    keep = stats[:, cv2.CC_STAT_AREA] <= max_share * h * w
+    keep[0] = False
+    return mask | keep[labels]
 
 
 def clean_mask(mask: np.ndarray, open_px: int = 0, close_px: int = 3, min_area: int = 20,

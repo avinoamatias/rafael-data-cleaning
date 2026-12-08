@@ -15,7 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vclean.align import Aligner  # noqa: E402
-from vclean.detect import detect_overlays  # noqa: E402
+from vclean.detect import detect_overlays, detect_static_overlay  # noqa: E402
 from vclean.framedetect import detect_with_frame_detector  # noqa: E402
 from vclean.inpainter import inpaint_frames, load_inpainter  # noqa: E402
 from vclean.mask import clean_mask, fill_holes, temporal_smooth  # noqa: E402
@@ -532,3 +532,29 @@ def test_cli_rejects_mask_count_mismatch(tmp_path, scene):
     write_video(tmp_path / "clip.mp4", dirty, 25, lossless=True)
     assert clean.main([str(tmp_path / "clip.mp4"), "--mask", str(tmp_path / "short.mp4"),
                        "-o", str(tmp_path / "o2")]) == 2
+
+
+def test_fill_holes_fills_a_box_outline_but_not_a_line_along_the_borders():
+    box = np.zeros((60, 80), bool)
+    box[10:30, 10:40] = True
+    box[12:28, 12:38] = False  # an outline
+    assert fill_holes(box)[10:30, 10:40].all()
+    border = np.zeros((60, 80), bool)
+    border[[0, -1], :] = border[:, [0, -1]] = True
+    assert not fill_holes(border)[1:-1, 1:-1].any(), "an overlay does not enclose most of the frame"
+
+
+def test_a_zoom_over_a_clean_scene_leaves_no_line_along_the_borders():
+    # warping mixes the black outside the frame into its edge pixels, which then looked fixed to
+    # the screen; filled as a hole, that masked the whole frame (video 1's end card)
+    rng = np.random.default_rng(3)
+    world = np.full((300, 400, 3), 250, np.uint8)  # an end card: a logo on white
+    world[110:190, 150:250] = cv2.GaussianBlur(rng.integers(0, 255, (80, 100, 3), np.uint8), (0, 0), 1.5)
+    frames = []
+    for t in range(24):
+        s = 1 + 0.012 * t  # a slow zoom
+        hom = np.array([[s, 0, 200 * (1 - s)], [0, s, 150 * (1 - s)], [0, 0, 1]], np.float32)
+        frames.append(cv2.warpPerspective(world, hom, (400, 300), flags=cv2.INTER_LINEAR)[60:240, 80:320])
+    mask, info = detect_static_overlay(np.stack(frames), min_positions=0)
+    assert info["motion_pairs"] > 0
+    assert mask.mean() < 0.02, f"{mask.mean():.1%} of a clean scene masked"

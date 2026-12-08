@@ -46,6 +46,9 @@ def motion_overlay_score(frames: np.ndarray, aligner: Aligner | None = None, gap
     t_count, h, w = frames.shape[:3]
     aligner = aligner or Aligner(frames)
     ones = np.ones((h, w), np.uint8)
+    # the warp's edge mixes in the black outside the frame: those pixels would look fixed to the
+    # screen (8/12, video 1's end card: a 2 px line along all four borders, then filled as a hole)
+    edge = np.ones((5, 5), np.uint8)
     # index 0: frame t warped onto s ("forward"), 1: s warped onto t ("backward")
     acc_screen = np.zeros((2, h, w), np.float32)
     acc_world = np.zeros((2, h, w), np.float32)
@@ -62,7 +65,7 @@ def motion_overlay_score(frames: np.ndarray, aligner: Aligner | None = None, gap
         diffs = []
         for src, dst, hk in ((g_t, g_s, hom), (g_s, g_t, np.linalg.inv(hom))):
             warped = cv2.warpPerspective(src, hk, (w, h), flags=cv2.INTER_LINEAR)
-            inside = cv2.warpPerspective(ones, hk, (w, h), flags=cv2.INTER_NEAREST) > 0
+            inside = cv2.erode(cv2.warpPerspective(ones, hk, (w, h), flags=cv2.INTER_NEAREST), edge) > 0
             diffs.append((np.abs(dst - warped), inside))
         world, inside = diffs[0]
         if (np.median(world[inside]) > explain * np.median(screen[inside])
