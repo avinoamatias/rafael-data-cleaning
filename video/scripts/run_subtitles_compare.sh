@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The dirtying team's videos with changing subtitles (dirty-images/videos_subtitles: a true mask per
-# frame), cleaned by us and scored by their video evaluator. Run from the repo root, with
-# dirty-images cloned next to it.
+# frame), cleaned by us and scored by their video evaluator. Run from anywhere:
+# dirty-images is the repo our folder sits in, or a clone next to our repo.
 #
 #   video/scripts/run_subtitles_compare.sh                      # all versions
 #   VERSIONS="auto" EXTRA="--no-motion-detect" OUT=outputs/subs_nomd video/scripts/run_subtitles_compare.sh
@@ -14,10 +14,15 @@
 # Writes $OUT/<version>/{cleaned,masks}/text/<name>/..., and the evaluator's report to $OUT/eval/report.md.
 set -euo pipefail
 
-DIRTY=${DIRTY:-../dirty-images}
+VIDEO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)  # our folder: clean.py, and outputs/ for the results
+# dirty-images: the repo our folder sits in (once merged into it), else a clone next to our repo
+if [ -z "${DIRTY:-}" ]; then
+  DIRTY=$VIDEO/../../dirty-images
+  [ -f "$VIDEO/../mask_repair/repair_pipeline.py" ] && DIRTY=$VIDEO/..
+fi
+if [ -z "${PY:-}" ]; then PY=.venv/bin/python; [ -x "$PY" ] || PY=$(command -v python3); fi
 VIDEOS=${VIDEOS:-videos_subtitles}
-OUT=${OUT:-outputs/subtitles}
-PY=${PY:-.venv/bin/python}
+OUT=${OUT:-$VIDEO/outputs/subtitles}
 VERSIONS=${VERSIONS:-"auto gt"}
 FILL=${FILL:-telea}
 read -r -a extra <<< "${EXTRA:-}"
@@ -40,7 +45,7 @@ for version in $VERSIONS; do
       *) echo "unknown version $version" >&2; exit 2 ;;
     esac
     echo "== $version $cat/$name"
-    "$PY" video/clean.py "${args[@]}" ${extra[@]+"${extra[@]}"} 2>&1 | grep -v Warning \
+    "$PY" "$VIDEO/clean.py" "${args[@]}" ${extra[@]+"${extra[@]}"} 2>&1 | grep -v Warning \
         | tee "$dst/cleaned/$cat/$name/log.txt" | grep -E "motion-based|captions|shot cuts|^masked|done:" || true
     for f in "$tmp"/frame_*.png; do  # frame_00000.png -> mask_0000.png (the evaluator's names)
       i=$(basename "$f" .png); i=$((10#${i#frame_}))
