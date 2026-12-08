@@ -48,6 +48,7 @@ def clean(video: bytes, name: str, args: list[str], masks: tuple[str, bytes] | N
     import subprocess
     import time
     import zipfile
+    import zlib
 
     work = Path("/tmp/work")
     out = work / "out"
@@ -80,7 +81,10 @@ def clean(video: bytes, name: str, args: list[str], masks: tuple[str, bytes] | N
                 z.write(f, f.name)
         files["masks.zip"] = buf.getvalue()
     for f in out.iterdir():
-        files[f.name] = f.read_bytes()
+        if f.suffix == ".npy":  # the raw confidence map: 1 byte a pixel, mostly zeros
+            files[f.name + ".z"] = zlib.compress(f.read_bytes(), 1)
+        else:
+            files[f.name] = f.read_bytes()
     return files
 
 
@@ -88,6 +92,7 @@ def clean(video: bytes, name: str, args: list[str], masks: tuple[str, bytes] | N
 def main(input: str, args: str = "", out: str = "", masks: str = "", gpu: str = "T4", env: str = "",
          save_masks: bool = False):
     import shlex
+    import zlib
 
     src = Path(input)
     dst = Path(out or f"outputs/modal/{src.stem}")
@@ -97,6 +102,8 @@ def main(input: str, args: str = "", out: str = "", masks: str = "", gpu: str = 
     files = fn.remote(src.read_bytes(), src.name, shlex.split(args),
                       (Path(masks).name, Path(masks).read_bytes()) if masks else None, extra, save_masks)
     for name, data in files.items():
+        if name.endswith(".z"):
+            name, data = name[:-2], zlib.decompress(data)
         (dst / name).write_bytes(data)
     log = files["log.txt"].decode()
     print("\n".join(line for line in log.splitlines() if "Warning" not in line and "warn(" not in line)[-3000:])
