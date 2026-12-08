@@ -31,11 +31,17 @@ def _gray(frame: np.ndarray) -> np.ndarray:
 
 def motion_overlay_score(frames: np.ndarray, aligner: Aligner | None = None, gap: int = 4,
                          stride: int = 2, min_motion_px: float = 2.0,
-                         min_evidence: float = 4.0) -> tuple[np.ndarray, int]:
+                         min_evidence: float = 4.0, explain: float = 0.7) -> tuple[np.ndarray, int]:
     """Per-pixel overlay score in [-1, 1] from motion consistency.
 
     Returns (score, number of frame pairs that had enough camera motion to count).
     Pixels without evidence (flat areas, no motion) score 0.
+
+    A pair counts only if the camera's motion explains the change: after warping, the frame
+    differs by at most `explain` times what it differs without warping (median and mean). A
+    motion found on a person who moves in front of a still camera does not: the background
+    then looks fixed to the screen everywhere (8/12, video 1: every pair of its first 1157
+    frames was such a pair; on the dirtying team's three moving-camera videos, none was).
     """
     t_count, h, w = frames.shape[:3]
     aligner = aligner or Aligner(frames)
@@ -53,11 +59,18 @@ def motion_overlay_score(frames: np.ndarray, aligner: Aligner | None = None, gap
             continue
         g_t, g_s = _gray(frames[t]), _gray(frames[s])
         screen = np.abs(g_s - g_t)
-        for k, (src, dst, hk) in enumerate(((g_t, g_s, hom), (g_s, g_t, np.linalg.inv(hom)))):
+        diffs = []
+        for src, dst, hk in ((g_t, g_s, hom), (g_s, g_t, np.linalg.inv(hom))):
             warped = cv2.warpPerspective(src, hk, (w, h), flags=cv2.INTER_LINEAR)
             inside = cv2.warpPerspective(ones, hk, (w, h), flags=cv2.INTER_NEAREST) > 0
+            diffs.append((np.abs(dst - warped), inside))
+        world, inside = diffs[0]
+        if (np.median(world[inside]) > explain * np.median(screen[inside])
+                or world[inside].mean() > explain * screen[inside].mean()):
+            continue  # the warp does not explain the change: not the camera's motion
+        for k, (world, inside) in enumerate(diffs):
             acc_screen[k] += screen * inside
-            acc_world[k] += np.abs(dst - warped) * inside
+            acc_world[k] += world * inside
             n_valid[k] += inside
         used_pairs += 1
 
@@ -88,19 +101,53 @@ def edge_persistence(frames: np.ndarray, stride: int = 2, low: int = 50, high: i
     return acc / max(len(sample), 1)
 
 
+def camera_positions(aligner: Aligner, n: int, size: tuple[int, int], spread: float = 0.014,
+                     every: int = 1) -> list[int]:
+    """Frames at distinct camera positions: each at least `spread` of the frame diagonal (mean
+    shift of the frame corners; 0.014 = 10 px at 640x360) from every frame picked before it.
+    A tripod's jitter or a breathing zoom gives 1-3, a pan or a hand-held camera dozens. A frame
+    that cannot be related to one picked (a failed alignment) is not counted as a new position."""
+    spread_px = spread * float(np.hypot(*size))
+    picked: list[int] = []
+    for t in range(0, n, every):
+        for k in picked:
+            h = aligner.homography(k, t)
+            if h is None or motion_magnitude(h, size) < spread_px:
+                break
+        else:
+            picked.append(t)
+    return picked
+
+
 def detect_static_overlay(frames: np.ndarray, score_threshold: float = 0.35,
                           edge_threshold: float = 0.9, dilate_px: int = 4,
-                          aligner: Aligner | None = None) -> tuple[np.ndarray, dict]:
+                          aligner: Aligner | None = None, spread: float = 0.014,
+                          min_positions: int = 6) -> tuple[np.ndarray, dict]:
     """One mask for an overlay that stays put over `frames` (whole clip or a window).
+
+    The test needs the camera to really move: at least `min_positions` camera positions
+    `spread` of the diagonal apart (camera_positions). Below that every edge of the scene stays put as
+    well, and the window gets no mask (min_positions=0: any pair of frames that moved
+    counts, as before). Persistent edges are counted over those positions only, so a
+    camera that stands still most of the time does not make the scene's edges persistent.
 
     Returns (mask HxW bool, info dict with the score maps for debugging).
     """
+    aligner = aligner or Aligner(frames)
+    info: dict = {}
+    positions = None
+    if min_positions > 0:
+        positions = camera_positions(aligner, len(frames), frames.shape[1:3], spread)
+        info["camera_positions"] = len(positions)
+        if len(positions) < min_positions:
+            info.update(motion_pairs=0, camera_moves=False)
+            return np.zeros(frames.shape[1:3], bool), info
     score, pairs = motion_overlay_score(frames, aligner=aligner)
-    info = {"motion_score": score, "motion_pairs": pairs}
+    info.update(motion_score=score, motion_pairs=pairs)
     raw = score_to_mask(score, score_threshold) if pairs else np.zeros(score.shape, bool)
     if pairs:
         # persistent edges are trusted only where the camera moved; otherwise every edge persists
-        persist = edge_persistence(frames)
+        persist = edge_persistence(frames) if positions is None else edge_persistence(frames[positions], stride=1)
         info["edge_persistence"] = persist
         raw |= (persist > edge_threshold) & (score > 0)
     mask = clean_mask(raw, dilate_px=dilate_px)

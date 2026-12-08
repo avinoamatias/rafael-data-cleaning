@@ -3,18 +3,21 @@
 Video only, and ours: nothing here looks at a single image to decide "this is text"
 (that is the images team's detector). Everything is a cue *in time*:
 
-  switch   a caption appears, disappears or is replaced in one step: in one frame a compact
-           area changes a lot, while the frames just before and just after it are steady.
-           A moving person changes gradually, a camera pan moves edges (compensated here by
-           the camera's shift between the two frames), so neither looks like a switch.
+  switch   a caption appears, disappears or is replaced: in one frame (or over a fade of a
+           few frames, every one of them changing it) a compact area changes a lot, while the
+           frames just before and just after are steady. A moving person changes gradually,
+           a camera pan moves edges (compensated here by the camera's shift between the
+           frames), so neither looks like a switch.
   band     the rows where switches happen again and again over the video: where the
            captions are. It is learned from the video itself, and nothing outside it is a
            caption (scene text, a title card's logo).
   segment  the frames between two switches (or a shot cut, shots.py). Within one, the caption
            is fixed on the screen, so its mask is fixed too: one mask per segment.
-  colour   the colour the captions are written in, learned from the switches: the switched
-           pixels show the caption on one side and all sorts of backgrounds on the other,
-           so the most common colour among them is the caption's. No single frame says it.
+  colour   the colours the captions are written in (a fill, an outline, a karaoke
+           highlight), learned from the switches: the switched pixels show the caption on
+           one side and all sorts of backgrounds on the other, so a colour that is common
+           among them and much more common there than in the band at large is the
+           caption's. No single frame says it.
   caption  in a segment, the pixels that stay put on the screen, are in the captions'
            colour (and closer to it than on the other side of the switch), and belong to a
            piece that switched at one of the switches next to the segment. Text that is
@@ -27,8 +30,10 @@ Video only, and ours: nothing here looks at a single image to decide "this is te
   shadow   how far around its letters a caption changes the picture (drop shadow, glow),
            learned from the switches too; the mask is grown by it.
 
-At a switch both captions may be half there (fade, compression), so the frames on both
-sides of it get the union of the two masks.
+During a fade both captions are half there, so its frames get the union of the two masks;
+so does a frame next to a switch that still shows the other caption's letters (compression
+smearing a switch: 8/12 there was none in the two real videos, and the dirtying team's
+evaluator counts a mask on a frame with nothing to remove as a false alarm).
 
 Two sources (clean.py --captions):
   temporal   the pixels come from the cues above (`temporal_caption_masks`): something to work
@@ -38,8 +43,10 @@ Two sources (clean.py --captions):
              (`detector_caption_masks`): it says "there is text here", we say "it changes in
              time, so it is a caption and not text in the scene".
 
-The thresholds are first guesses checked by eye on two real videos (8/12), not tuned on
-any score.
+The thresholds are first guesses checked by eye on two real videos (8/12). The colours,
+fades, the gaps after a caption and `union` were then fixed (8/12) on the dirtying team's six
+subtitle videos (dirty-images/videos_subtitles, a true mask per frame), with the two real
+videos checked against the masks first checked by eye.
 """
 from __future__ import annotations
 
@@ -56,6 +63,8 @@ class CaptionOptions:
     jump: float = 40.0        # a switching pixel changes by more than this (max over B, G, R) in one frame
     steady: float = 15.0      # ... and by less than this in each of the `hold` frames before and after it
     hold: int = 3             # (3: some videos repeat each frame 3 times, so 2 calm steps prove nothing)
+    max_fade: int = 5         # a caption may also fade in or out over up to this many steps, each changing it
+                              # by at least `steady` (a 3-frame fade in: 4 steps from nothing to all of it)
     work_scale: float = 0.5   # switches and the band are found at this scale (noise averages out)
     band_level: float = 0.3   # band = rows around the busiest one with >= this share of its switches
     band_margin: float = 0.6  # ... grown by this share of its height on each side (shadows, ascenders)
@@ -64,10 +73,16 @@ class CaptionOptions:
     event_noise: float = 4.0  # ... and this many times the band's usual flicker (75th percentile)
     still: float = 25.0       # caption pixels stay within this of the segment's median ...
     still_frac: float = 0.8   # ... in this share of its frames
-    colour_tol: float = 40.0  # caption pixels are within this of the colour the captions switch on with
-    max_cover: float = 0.25   # more of the band than this in the captions' colour: a bright background (an end
-                              # card, a white wipe), not letters over a picture (8/12: letters 5-14%, outro 33-100%)
+    colour_tol: float = 40.0  # caption pixels are within this of a colour the captions switch on with
+    colour_share: float = 0.1  # a caption colour: at least this share of the switched values ...
+    colour_lift: float = 1.5   # ... this many times its share of the band's pixels overall ...
+    colour_lift_out: float = 4.0  # ... and this many times its share of the picture outside the band
+    max_colours: int = 3
+    max_cover: float = 0.25   # more of the band than this in one caption colour, in a segment: that colour is
+                              # the background there (an end card, a white wipe, a dark scene behind a black
+                              # outline), not letters over a picture (8/12: letters 5-14%, outro 33-100%)
     side_margin: float = 20.0  # ... and closer to it, by this much, than on the other side of the switch
+    side_share: float = 0.25   # a switch is evidence for the side with at least this share of the other's caption pixels
     shadow_level: float = 2.0  # the caption's shadow reaches as far as it changes the picture by this much ...
     max_shadow_px: int = 8     # ... at most (learned from the switches; the mask covers it: it is dirt too)
     evidence: int = 2         # switches on each side of a segment whose changes count as its evidence
@@ -77,23 +92,12 @@ class CaptionOptions:
     letter_height: float = 1.2  # ... no taller than this share of it, on the same line ...
     neighbour_change: float = 0.6  # ... and the segment's picture differs from a neighbouring one in this share of it
     neighbour_rounds: int = 3  # (letter by letter)
-    union: int = 1            # frames on each side of a switch that get both captions' masks
+    carry_share: float = 0.5  # a segment with no switch of its own goes on with its neighbour's caption if this
+                              # share of it is still there
+    union: int = 1            # frames on each side of a switch that may get both captions' masks ...
+    residue: float = 0.2      # ... where this share of the other caption's letters shows in its colours
+                              # (a switch smeared by compression; 8/12: none in the two real videos)
     dilate_px: int = 1        # final growth (the images team's fixer wants at most 1 px)
-
-
-def _steady_steps(diff: np.ndarray, hold: int, steady: float, shots: np.ndarray) -> np.ndarray:
-    """(T-1,H,W) bool: steps t whose pixels were steady for `hold` steps before and after."""
-    n = len(diff)
-    ok = np.zeros(diff.shape, bool)
-    calm = diff < steady
-    for t in range(hold, n - hold):
-        if shots[t - hold] != shots[t + 1 + hold]:
-            continue  # the steadiness test would look across a shot cut
-        m = np.ones(diff.shape[1:], bool)
-        for k in range(1, hold + 1):
-            m &= calm[t - k] & calm[t + k]
-        ok[t] = m
-    return ok
 
 
 def _frame_shift(a: np.ndarray, b: np.ndarray, window: np.ndarray) -> np.ndarray:
@@ -104,29 +108,52 @@ def _frame_shift(a: np.ndarray, b: np.ndarray, window: np.ndarray) -> np.ndarray
 
 
 def switch_maps(frames: np.ndarray, options: CaptionOptions, shots: np.ndarray) -> np.ndarray:
-    """(T-1,h,w) bool at work scale: pixels that switched between frame t and t+1.
+    """(T-1,h,w) uint8 at work scale: L > 0 where a pixel switches from frame t to frame t+L.
 
-    The jump must show both on the screen and after compensating the camera's shift
-    between the two frames (a pan moves edges, it does not switch them); steadiness is
-    tested on the screen, where a caption is fixed.
+    The pixel is steady for `hold` steps before frame t and after frame t+L, and changes by
+    more than `jump` between the two. L = 1 is a switch in one step; L up to `max_fade` is a
+    fade (or a pop-in), every step in between changing it by at least `steady`, also after the
+    camera's shift in that step is compensated. The jump must
+    show both on the screen and after compensating the camera's shift between the two frames
+    (a pan moves edges, it does not switch them); steadiness is tested on the screen, where a
+    caption is fixed.
     """
     s = options.work_scale
     small = np.stack([cv2.resize(f, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s != 1 else f
                       for f in frames])
+    n = len(frames) - 1
     h, w = small.shape[1:3]
     window = cv2.createHanningWindow((w, h), cv2.CV_32F)
-    screen = np.empty((len(frames) - 1, h, w), np.uint8)
-    world = np.empty_like(screen)
-    for t in range(len(frames) - 1):
-        screen[t] = cv2.absdiff(small[t + 1], small[t]).max(-1)
+    calm = np.empty((n, h, w), bool)
+    still = np.empty((n, h, w), bool)  # ... and steady in the world, after the camera's shift
+    for t in range(n):
+        calm[t] = cv2.absdiff(small[t + 1], small[t]).max(-1) < options.steady
         moved = cv2.warpAffine(small[t], _frame_shift(small[t], small[t + 1], window), (w, h),
                                borderMode=cv2.BORDER_REPLICATE)
-        world[t] = cv2.absdiff(small[t + 1], moved).max(-1)
-    jump = np.minimum(screen, world) > options.jump
-    jump &= _steady_steps(screen, options.hold, options.steady, shots)
-    cut = shots[:-1] != shots[1:]
-    jump[cut] = False
-    return jump
+        still[t] = cv2.absdiff(small[t + 1], moved).max(-1) < options.steady
+    length = np.zeros((n, h, w), np.uint8)
+    hold = options.hold
+    for t in range(hold, n):
+        moving = calm[t - hold:t].all(0)  # steady before frame t
+        for fade in range(1, options.max_fade + 1):
+            end = t + fade  # the frame the switch ends on
+            if end + hold > n or shots[t - hold] != shots[end + hold]:
+                break  # no steady frames after it, or the test would look across a shot cut
+            if fade > 1:  # every step of a fade changes the pixel, on the screen and in the world (a pan
+                # carries an edge across a pixel step by step too, but the camera's shift undoes that)
+                moving &= ~(calm[end - 1] | still[end - 1])
+                if fade == 2:
+                    moving &= ~(calm[t] | still[t])
+            if not moving.any():
+                break
+            found = moving & calm[end:end + hold].all(0) & (cv2.absdiff(small[end], small[t]).max(-1) > options.jump)
+            if not found.any():
+                continue
+            moved = cv2.warpAffine(small[t], _frame_shift(small[t], small[end], window), (w, h),
+                                   borderMode=cv2.BORDER_REPLICATE)
+            found &= cv2.absdiff(small[end], moved).max(-1) > options.jump
+            length[t][found] = fade
+    return length
 
 
 def find_band(switches: np.ndarray, options: CaptionOptions, height: int) -> tuple[int, int] | None:
@@ -153,35 +180,63 @@ def find_band(switches: np.ndarray, options: CaptionOptions, height: int) -> tup
     return y0, y1
 
 
-def find_switches(switches: np.ndarray, band: tuple[int, int], options: CaptionOptions) -> tuple[list[int], np.ndarray]:
-    """Steps t (between frame t and t+1) where the caption switches, and the per-step counts."""
+def find_switches(switches: np.ndarray, band: tuple[int, int], options: CaptionOptions
+                  ) -> tuple[dict[int, int], np.ndarray]:
+    """Switches of the captions, {step t: length L} (from frame t to frame t+L), and the per-step counts.
+
+    switches: switch_maps' lengths. Where two found switches overlap (a fade seen from two
+    starts), the one more pixels show is kept.
+    """
     s = options.work_scale
     lo, hi = int(band[0] * s), max(int(np.ceil(band[1] * s)), int(band[0] * s) + 1)
-    counts = switches[:, lo:hi].sum((1, 2))
+    sub = switches[:, lo:hi]
+    counts = np.count_nonzero(sub, axis=(1, 2))
     area = (hi - lo) * switches.shape[2]
     noise = float(np.percentile(counts, 75)) if len(counts) else 0.0  # most steps switch nothing
     level = max(options.event_px * area, options.event_noise * noise)
-    return [int(t) for t in np.flatnonzero(counts >= level)], counts
+    events: dict[int, int] = {}
+    last = None
+    for t in (int(t) for t in np.flatnonzero(counts >= level)):
+        fade = int(np.bincount(sub[t][sub[t] > 0]).argmax())
+        if last is not None and t < last + events[last]:  # starts before the previous one has ended
+            if counts[t] <= counts[last]:
+                continue
+            del events[last]
+        events[t] = fade
+        last = t
+    return events, counts
 
 
-def _segments(t_count: int, switches: list[int], cuts: list[int]) -> list[tuple[int, int]]:
-    """(first, last) frames of the pieces between switches and cuts."""
-    bounds = sorted(set(switches) | set(cuts))
-    starts = [0] + [b + 1 for b in bounds if b + 1 < t_count]
-    ends = [b for b in bounds if b + 1 < t_count] + [t_count - 1]
-    return [(a, b) for a, b in zip(starts, ends) if b >= a]
+def _segments(t_count: int, events: dict[int, int], cuts: list[int]) -> tuple[list[tuple[int, int]], list]:
+    """(first, last) frames of the pieces between switches and cuts, and what lies between piece k and
+    k+1: the step t of a switch (the frames t+1 .. t+L-1 of a fade belong to neither), or None (a cut)."""
+    bounds = sorted([(t, t + fade, t) for t, fade in events.items()] + [(c, c + 1, None) for c in cuts],
+                    key=lambda b: b[0])
+    segments, links, start = [], [], 0
+    for end, after, link in bounds:
+        if end < start or after >= t_count:
+            continue
+        segments.append((start, end))
+        links.append(link)
+        start = after
+    segments.append((start, t_count - 1))
+    return segments, links
 
 
-def _full_switch(frames: np.ndarray, t: int, options: CaptionOptions, shots: np.ndarray) -> np.ndarray:
-    """Switched pixels of step t at full resolution (frames: the band crop)."""
-    lo, hi = t - options.hold, t + 1 + options.hold
+def _full_switch(frames: np.ndarray, t: int, fade: int, options: CaptionOptions, shots: np.ndarray) -> np.ndarray:
+    """Pixels that switch from frame t to frame t+fade, at full resolution (frames: the band crop)."""
+    end = t + fade
+    lo, hi = t - options.hold, end + options.hold
     if lo < 0 or hi >= len(frames) or shots[lo] != shots[hi]:
-        lo, hi = max(t, 0), min(t + 1, len(frames) - 1)  # too close to an end or a cut: jump only
-    jump = cv2.absdiff(frames[t + 1], frames[t]).max(-1) > options.jump
-    for k in range(lo, t):
-        jump &= cv2.absdiff(frames[k + 1], frames[k]).max(-1) < options.steady
-    for k in range(t + 1, hi):
-        jump &= cv2.absdiff(frames[k + 1], frames[k]).max(-1) < options.steady
+        lo, hi = t, end  # too close to an end or a cut: the jump only
+    jump = cv2.absdiff(frames[end], frames[t]).max(-1) > options.jump
+    for k in range(lo, hi):
+        step = cv2.absdiff(frames[k + 1], frames[k]).max(-1)
+        if t <= k < end:
+            if fade > 1:
+                jump &= step >= options.steady  # every step of a fade changes it
+        else:
+            jump &= step < options.steady
     return jump
 
 
@@ -203,32 +258,77 @@ def _segment_stills(crop: np.ndarray, segments: list[tuple[int, int]], options: 
     return medians, still
 
 
-def caption_colour(crop: np.ndarray, steps: list[int], full_switch) -> np.ndarray | None:
-    """The colour the captions are written in, learned from their switches: (3,) BGR.
+def colour_distance(image: np.ndarray, palette: np.ndarray) -> np.ndarray:
+    """(...) float32: distance (max over B, G, R) from each pixel to the nearest colour of the palette."""
+    img = image.astype(np.float32)
+    return np.min([np.abs(img - c).max(-1) for c in palette], axis=0)
+
+
+def caption_colours(crop: np.ndarray, events: dict[int, int], full_switch, options: CaptionOptions,
+                    outside: np.ndarray | None = None) -> np.ndarray | None:
+    """The colours the captions are written in, learned from their switches: (N,3) BGR, most common first.
 
     At every switch the switched pixels show the caption on one side and whatever was there
     on the other. Over many switches the background side is all sorts of colours, while the
-    caption side is the same few: the most common colour among the switched values. This
-    takes many switches of one video; a single image cannot tell it.
+    caption side is the same few (a fill, an outline, a highlight). A colour is the captions'
+    if it is common among the switched values and much more common there than in the band at
+    large and in the picture outside the band (`outside`: (N,3) pixels): the black outline of
+    white letters over a dark scene is common among the switched values but just as common in
+    the band, and a dark coat that keeps passing behind the captions is found above them too,
+    so neither is learned; the shadow width covers an outline. If no colour stands out, the
+    most common one is taken. Several switches of one video are needed; a single image cannot
+    tell it.
     """
     values = []
-    for t in steps:
+    for t, fade in events.items():
         m = full_switch(t)
-        values += [crop[t][m], crop[t + 1][m]]
+        values += [crop[t][m], crop[t + fade][m]]
     if not values:
         return None
     v = np.concatenate(values).astype(np.int32)
-    q = v // 32  # 8 levels per channel
-    codes = (q[:, 0] * 8 + q[:, 1]) * 8 + q[:, 2]
-    mode = np.bincount(codes, minlength=512).argmax()
-    return np.median(v[codes == mode], axis=0).astype(np.float32)
+    if not len(v):
+        return None
+
+    def codes(a: np.ndarray) -> np.ndarray:
+        q = a // 32  # 8 levels per channel
+        return (q[..., 0] * 8 + q[..., 1]) * 8 + q[..., 2]
+
+    c = codes(v)
+    switched = np.bincount(c, minlength=512) / len(v)
+    sample = crop[np.linspace(0, len(crop) - 1, min(len(crop), 200)).astype(int)].reshape(-1, 3).astype(np.int32)
+    band = np.bincount(codes(sample), minlength=512) / len(sample)
+    out = (np.bincount(codes(outside.astype(np.int32)), minlength=512) / len(outside)
+           if outside is not None and len(outside) else np.zeros(512))
+    palette: list[np.ndarray] = []
+    for b in np.argsort(switched)[::-1]:
+        if switched[b] < options.colour_share or len(palette) >= options.max_colours:
+            break
+        if switched[b] < options.colour_lift * band[b] or switched[b] < options.colour_lift_out * out[b]:
+            continue  # as common in the band at large or elsewhere: the scene, or an outline over a dark scene
+        colour = np.median(v[c == b], axis=0).astype(np.float32)
+        if all(np.abs(colour - p).max() > options.colour_tol for p in palette):
+            palette.append(colour)
+    if not palette:  # nothing stands out: the most common colour, as before
+        b = int(switched.argmax())
+        palette.append(np.median(v[c == b], axis=0).astype(np.float32))
+    return np.stack(palette)
 
 
-def _segment_candidates(k: int, medians: np.ndarray, still: np.ndarray, colour: np.ndarray,
-                        options: CaptionOptions) -> np.ndarray:
-    """Pixels of the band that stay put during segment k in the captions' colour."""
-    near = np.abs(medians[k].astype(np.float32) - colour).max(-1) <= options.colour_tol
-    return still[k] & near
+def _segment_candidates(k: int, medians: np.ndarray, still: np.ndarray, palette: np.ndarray,
+                        options: CaptionOptions) -> tuple[np.ndarray, bool]:
+    """Pixels of the band that stay put during segment k in one of the captions' colours, and
+    whether a colour was left out: one that covers more than `max_cover` of the band there is
+    the background in that segment (a white end card, a dark scene behind a black outline)."""
+    out = np.zeros(still[k].shape, bool)
+    img = medians[k].astype(np.float32)
+    dropped = False
+    for c in palette:
+        near = np.abs(img - c).max(-1) <= options.colour_tol
+        if near.mean() > options.max_cover:
+            dropped = True
+        else:
+            out |= near
+    return still[k] & out, dropped
 
 
 def _gate(candidates: np.ndarray, evidence: np.ndarray, options: CaptionOptions) -> np.ndarray:
@@ -280,7 +380,7 @@ def _neighbour_letters(kept: np.ndarray, candidates: np.ndarray, changed: np.nda
     return out
 
 
-def shadow_width(crop: np.ndarray, steps: list[int], full_switch, colour: np.ndarray,
+def shadow_width(crop: np.ndarray, events: dict[int, int], full_switch, palette: np.ndarray,
                  options: CaptionOptions) -> tuple[int, list[float]]:
     """How far around its letters a caption changes the picture (drop shadow, glow, soft edge), in px.
 
@@ -291,10 +391,10 @@ def shadow_width(crop: np.ndarray, steps: list[int], full_switch, colour: np.nda
     """
     far = options.max_shadow_px + 8
     total, count = np.zeros(far + 1), np.zeros(far + 1)
-    for t in steps:
-        a, b = crop[t].astype(np.float32), crop[t + 1].astype(np.float32)
-        on_a = np.abs(a - colour).max(-1) <= options.colour_tol
-        on_b = np.abs(b - colour).max(-1) <= options.colour_tol
+    for t, fade in events.items():
+        a, b = crop[t].astype(np.float32), crop[t + fade].astype(np.float32)
+        on_a = colour_distance(a, palette) <= options.colour_tol
+        on_b = colour_distance(b, palette) <= options.colour_tol
         switched = full_switch(t)
         for letters, with_caption, without in ((on_b & ~on_a & switched, b, a), (on_a & ~on_b & switched, a, b)):
             if not letters.any():
@@ -324,42 +424,54 @@ def _finish(mask: np.ndarray, options: CaptionOptions, shadow_px: int = 0) -> np
 
 
 def _assemble(t_count: int, shape: tuple[int, int], band: tuple[int, int], segments: list[tuple[int, int]],
-              seg_masks: list[np.ndarray], switch_steps: set[int], union: int) -> np.ndarray:
-    """(T,H,W) masks: each segment's mask on its frames, the union of both around a switch."""
+              seg_masks: list[np.ndarray], links: list, events: dict[int, int], union: int,
+              shows=None) -> np.ndarray:
+    """(T,H,W) masks: each segment's mask on its frames; the frames of a fade get both captions' masks,
+    and up to `union` frames on each side of a switch get the other caption's mask too, where
+    shows(k, f) says frame f still (already) shows segment k's caption (all of them if not given)."""
     masks = np.zeros((t_count, *shape), bool)
     y0, y1 = band
     for (a, b), m in zip(segments, seg_masks):
         masks[a:b + 1, y0:y1] = m
     for k in range(1, len(segments)):
-        t = segments[k][0] - 1  # the step between segment k-1 and k
-        if t not in switch_steps:
+        t = links[k - 1]  # the switch between segment k-1 and k
+        if t is None:
             continue  # a shot cut: nothing is carried across
-        prev_m, next_m = seg_masks[k - 1], seg_masks[k]
-        both = prev_m | next_m
-        first = max(segments[k - 1][0], t + 1 - union)
-        last = min(segments[k][1], t + union)
-        masks[first:last + 1, y0:y1] |= both
+        end = t + events[t]
+        masks[t + 1:end, y0:y1] |= seg_masks[k - 1] | seg_masks[k]  # a fade: both are half there
+        for f in range(max(segments[k - 1][0], t + 1 - union), t + 1):
+            if shows is None or shows(k, f):
+                masks[f, y0:y1] |= seg_masks[k]
+        for f in range(end, min(segments[k][1], end - 1 + union) + 1):
+            if shows is None or shows(k - 1, f):
+                masks[f, y0:y1] |= seg_masks[k - 1]
     return masks
 
 
-def _evidence(k: int, segments, switch_steps, full_switch, n_side: int,
-              closer=None) -> np.ndarray | None:
+def _evidence(k: int, segments, links, full_switch, n_side: int,
+              closer=None, side_share: float = 0.0) -> np.ndarray | None:
     """Union of the switched pixels at up to `n_side` switches before and after segment k.
 
-    closer(k, j): pixels in which segment k is closer to the captions' colour than segment j;
-    if given, a switch counts only where segment k is on the caption's side of it (it appeared
-    before k or disappears after it), not where the neighbour's caption came or went.
+    closer(k, j): pixels in which segment k shows a caption colour and segment j does not; if
+    given, a switch counts only where segment k is on the caption's side of it (it appeared
+    before k or disappears after it), not where the neighbour's caption came or went; and only
+    if that side holds at least `side_share` of what the other side holds there: when a caption
+    goes, the few pixels where the picture left behind happens to be in a caption colour (a
+    dark scene behind the black outline of white letters) are not a caption.
     """
     out = None
     for direction in (-1, 1):
         j, used = k, 0
         while used < n_side and 0 <= j < len(segments):
-            t = segments[j][0] - 1 if direction < 0 else segments[j][1]
-            if t < 0 or t not in switch_steps:
-                break
+            link = j - 1 if direction < 0 else j  # links[i]: between segment i and i+1
+            if not 0 <= link < len(links) or links[link] is None:
+                break  # an end, or a shot cut
+            t = links[link]
             m = full_switch(t)
             if closer is not None:
-                m = m & closer(k, j + direction)
+                mine = m & closer(k, j + direction)
+                theirs = np.count_nonzero(m & closer(j + direction, k))
+                m = mine if np.count_nonzero(mine) >= side_share * theirs else np.zeros_like(m)
             out = m.copy() if out is None else out | m
             used += 1
             j += direction
@@ -400,58 +512,60 @@ def _caption_masks(frames: np.ndarray, cuts: list[int] | None, options: CaptionO
     if t_count < 2:
         return np.zeros((t_count, height, width), bool), info
     switches = switch_maps(frames, options, shots)
-    band = find_band(switches, options, height)
+    band = find_band(switches > 0, options, height)
     learned_here = band is not None
     if band is None and known and known.get("band"):
         band = tuple(known["band"])  # too few switches here to learn it: the band of the earlier piece
     if band is None:
         return np.zeros((t_count, height, width), bool), info
     info["learned_here"] = learned_here
-    steps, counts = find_switches(switches, band, options)
+    events, counts = find_switches(switches, band, options)
     del switches
-    info["band"], info["switches"] = band, steps
+    info["band"], info["switches"] = band, sorted(events)
+    info["fades"] = {t: fade for t, fade in events.items() if fade > 1}
     y0, y1 = band
     crop = np.ascontiguousarray(frames[:, y0:y1])
-    segments = _segments(t_count, steps, cuts)
+    segments, links = _segments(t_count, events, cuts)
     info["segments"] = len(segments)
-    switch_steps = set(steps)
     cache: dict[int, np.ndarray] = {}
 
     def full_switch(t: int) -> np.ndarray:
         if t not in cache:
-            cache[t] = _full_switch(crop, t, options, shots)
+            cache[t] = _full_switch(crop, t, events[t], options, shots)
         return cache[t]
 
     if detect is None:
         medians, still = _segment_stills(crop, segments, options)
-        colour = caption_colour(crop, steps, full_switch)
+        pick = np.linspace(0, t_count - 1, min(t_count, 200)).astype(int)
+        outside = np.concatenate([frames[pick, :y0].reshape(-1, 3), frames[pick, y1:].reshape(-1, 3)])
+        colour = caption_colours(crop, events, full_switch, options, outside)
         if not learned_here and known.get("colour") is not None:
-            colour = np.asarray(known["colour"], np.float32)
-        info["colour"] = None if colour is None else [int(c) for c in colour]
+            colour = np.atleast_2d(np.asarray(known["colour"], np.float32))
+        info["colour"] = None if colour is None else [[int(v) for v in c] for c in colour]
     closer = None
     if detect is None and colour is not None:
-        off = np.abs(medians.astype(np.float32) - colour).max(-1)  # (K,h,W): distance to the caption colour
+        off = np.stack([colour_distance(m, colour) for m in medians])  # (K,h,W): distance to the caption colours
 
         def closer(k: int, j: int) -> np.ndarray:
-            return off[k] + options.side_margin < off[j]
+            return (off[k] <= options.colour_tol) & (off[k] + options.side_margin < off[j])
 
     blank = np.zeros((y1 - y0, width), bool)
     kept = [blank] * len(segments)
     if detect is None and colour is not None:
-        shadow_px, info["shadow_profile"] = shadow_width(crop, steps, full_switch, colour, options)
+        shadow_px, info["shadow_profile"] = shadow_width(crop, events, full_switch, colour, options)
         if not learned_here and known.get("shadow_px") is not None:
             shadow_px = int(known["shadow_px"])
         info["shadow_px"] = shadow_px
-        evidence = [_evidence(k, segments, switch_steps, full_switch, options.evidence, closer)
+        evidence = [_evidence(k, segments, links, full_switch, options.evidence, closer, options.side_share)
                     for k in range(len(segments))]
-        candidates = [_segment_candidates(k, medians, still, colour, options) for k in range(len(segments))]
-        candidates = [blank if c.mean() > options.max_cover else c for c in candidates]
-        info["bright_segments"] = sum(c is blank for c in candidates)
+        found = [_segment_candidates(k, medians, still, colour, options) for k in range(len(segments))]
+        candidates = [c for c, _ in found]
+        info["bright_segments"] = sum(d for _, d in found)  # segments where a caption colour is the background
 
         def carried(k: int, j: int) -> np.ndarray:
             """Letters of segment j that stay as they are into segment k (no switch between them):
             two captions with a letter at the same place, so it never switched."""
-            if segments[min(k, j)][1] not in switch_steps:
+            if links[min(k, j)] is None:
                 return blank  # a shot cut
             same = np.abs(medians[k].astype(np.int16) - medians[j].astype(np.int16)).max(-1) < options.jump
             return kept[j] & same & candidates[k]
@@ -461,7 +575,11 @@ def _caption_masks(frames: np.ndarray, cuts: list[int] | None, options: CaptionO
                 ev = blank if evidence[k] is None else evidence[k]
                 j = k - 1 if order.step == 1 else k + 1
                 if 0 <= j < len(segments):
-                    ev = ev | carried(k, j)
+                    c = carried(k, j)
+                    # a caption of its own switched here and shares letters with j's, or j's caption goes on
+                    # (most of it is still there): not a few outline pixels over a dark scene after it went
+                    if ev.any() or np.count_nonzero(c) >= options.carry_share * np.count_nonzero(kept[j]):
+                        ev = ev | c
                 if ev.any():
                     kept[k] = kept[k] | _gate(candidates[k], ev, options)
         for k in range(len(segments)):
@@ -469,15 +587,24 @@ def _caption_masks(frames: np.ndarray, cuts: list[int] | None, options: CaptionO
                 continue
             changed = blank.copy()  # the segment's picture is a caption's, its neighbour's is not
             for j in (k - 1, k + 1):
-                if 0 <= j < len(segments) and segments[min(k, j)][1] in switch_steps:
+                if 0 <= j < len(segments) and links[min(k, j)] is not None:
                     differ = np.abs(medians[k].astype(np.int16) - medians[j].astype(np.int16)).max(-1) >= options.jump
                     changed |= closer(k, j) & differ
             kept[k] = _neighbour_letters(kept[k], candidates[k], changed, options)
         seg_masks = [_finish(m, options, shadow_px) for m in kept]
+
+        def shows(k: int, f: int) -> bool:
+            """Does frame f (next to a switch, in segment k-1 or k+1) still show segment k's letters?"""
+            j = next(i for i, (a, b) in enumerate(segments) if a <= f <= b)
+            letters = kept[k] & ~kept[j]
+            if np.count_nonzero(letters) < 20:
+                return False
+            near = colour_distance(crop[f][letters], colour) <= options.colour_tol
+            return near.mean() >= options.residue
     elif detect is not None:
         seg_masks = []
         for k, (a, b) in enumerate(segments):
-            ev = _evidence(k, segments, switch_steps, full_switch, options.evidence)
+            ev = _evidence(k, segments, links, full_switch, options.evidence)
             if ev is None:
                 seg_masks.append(blank)
                 continue
@@ -489,6 +616,7 @@ def _caption_masks(frames: np.ndarray, cuts: list[int] | None, options: CaptionO
             seg_masks.append(_finish(_gate(found, ev, options), options))
     else:
         seg_masks = kept
-    masks = _assemble(t_count, (height, width), band, segments, seg_masks, switch_steps, options.union)
+    masks = _assemble(t_count, (height, width), band, segments, seg_masks, links, events, options.union,
+                      shows if detect is None and colour is not None else None)
     info["frames_with_captions"] = int(masks.any(axis=(1, 2)).sum())
     return masks, info

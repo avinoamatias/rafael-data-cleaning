@@ -107,12 +107,23 @@ def test_temporal_captions_follow_each_caption_and_keep_the_wall(talk):
             assert not masks[t].any(), f"frame {t} has no caption"
 
 
-def test_captions_get_both_masks_at_a_switch(talk):
+def test_captions_get_both_masks_at_a_switch_only_where_the_old_one_still_shows(talk):
     frames, truth, _, _ = talk
-    masks, info = temporal_caption_masks(frames, find_cuts(frames))
     t = 2 * PER_WORD + PER_WORD - 1  # last frame of "WORLD", "ABOUT" follows
-    assert (masks[t] | ~truth[t + 1]).all() and (masks[t + 1] | ~truth[t]).all()
+    masks, info = temporal_caption_masks(frames, find_cuts(frames))
     assert t in info["switches"]
+    grown = cv2.dilate(truth[t + 1].astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    assert (masks[t + 1] | ~truth[t + 1]).all() and not (masks[t + 1] & truth[t] & ~grown).any(), \
+        "a clean switch: the first frame of the new caption gets its mask only"
+    # compression smears the switch: the first frame of "ABOUT" still shows the left part of "WORLD"
+    smeared = frames.copy()
+    world, _ = _caption_layer("WORLD")
+    about, _ = _caption_layer("ABOUT")
+    left = world & ~about
+    left[:, W // 2:] = False
+    smeared[t + 1][left] = (252, 254, 255)
+    masks, _ = temporal_caption_masks(smeared, find_cuts(smeared))
+    assert (masks[t + 1] | ~left).all(), "what is left of the old caption is masked too"
 
 
 def test_detector_captions_drop_text_that_does_not_switch(talk):
@@ -177,31 +188,6 @@ def test_restore_does_not_copy_across_a_cut():
     assert (conf[:6][masks[:6]] == Confidence.COPIED).all(), "without a cut, shot 2 is copied from"
     _, conf, stats = restore(frames, masks, fill="telea", alpha=False, cuts=[5])
     assert not (conf == Confidence.COPIED).any() and any("shot cuts" in n for n in stats.notes)
-
-
-def test_propainter_runs_each_shot_alone(monkeypatch):
-    from vclean import propainter
-    runs = []
-
-    def fake_run(repo, frames, masks, options):
-        runs.append(len(frames))
-        out = frames.copy()
-        out[masks] = 7
-        return out
-
-    monkeypatch.setattr(propainter, "find_propainter", lambda d=None: Path("."))
-    monkeypatch.setattr(propainter, "_run", fake_run)
-    frames = np.zeros((30, 16, 16, 3), np.uint8)
-    masks = np.zeros((30, 16, 16), bool)
-    masks[:, 4:8, 4:8] = True
-    options = propainter.ProPainterOptions(chunk=8, context=3)
-    out = propainter.propainter_fill(frames, masks, options, cuts=[11, 19])
-    assert (out[masks] == 7).all() and not out[~masks].any()
-    # shots 0-11, 12-19, 20-29; chunks of 8 inside each, context only from the same shot
-    assert runs == [11, 7, 8, 10, 5]
-    runs.clear()
-    propainter.propainter_fill(frames, masks, options)
-    assert runs == [11, 14, 14, 9], "without cuts: as before"
 
 
 def test_cli_captions_end_to_end_in_chunks(tmp_path, talk):
@@ -325,3 +311,58 @@ def test_region_px_does_not_copy_a_moved_person_into_a_wide_caption():
     out, filled = temporal_fill(frames, masks, window=2, aligner=still, region_px=16)
     assert not filled[1, 25:35, 52:64].any() and not filled[1, 25:35, 84:96].any()  # left to the fill
     assert filled[1, 25:35, 10:40].all() and (out[1, 25:35, 10:40] == scene[25:35, 10:40]).all()
+
+
+def _outlined_clip(fade: int = 0, dark: bool = False):
+    """Captions in white letters with a black outline, with gaps between them; `fade` frames of
+    fading in and out (the caption's opacity steps 1/(fade+1), 2/(fade+1), ...); `dark`: the bottom
+    of the scene is near black, like the outline. Returns (frames, true masks: opacity > 0)."""
+    words = ["", "HELLO", "", "WORLD", "", "ABOUT", "", "VIDEO", "", "CLEAN", ""]
+    per = 12
+    frames, truth = [], []
+    base = _scene(3)
+    if dark:
+        base[H // 2:] = (base[H // 2:] * 0.08).astype(np.uint8)
+    for t in range(len(words) * per):
+        f = base.copy()
+        word, i = words[t // per], t % per
+        letters, _ = _caption_layer(word)
+        outline = (cv2.dilate(letters.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & ~letters
+        alpha = 1.0 if not fade else min(1.0, (i + 1) / (fade + 1), (per - i) / (fade + 1))
+        if word:
+            f[outline] = (f[outline] * (1 - alpha)).astype(np.uint8)
+            f[letters] = (f[letters] * (1 - alpha) + 255 * alpha).astype(np.uint8)
+        frames.append(f)
+        truth.append(letters | outline)
+    return np.stack(frames), np.stack(truth)
+
+
+def test_fading_captions_are_followed_frame_by_frame():
+    frames, truth = _outlined_clip(fade=3)
+    masks, info = temporal_caption_masks(frames, [])
+    assert info["fades"], "the fades are found as switches of several frames"
+    assert (masks | ~truth).mean() > 0.998, "the caption is masked while it fades in and out"
+    empty = ~truth.any((1, 2))
+    assert not masks[empty].any(), "no mask where no caption shows"
+
+
+def test_a_black_outline_over_a_dark_scene_does_not_stay_after_the_caption():
+    frames, truth = _outlined_clip(dark=True)
+    masks, info = temporal_caption_masks(frames, [])
+    assert (masks | ~truth).mean() > 0.998
+    empty = ~truth.any((1, 2))
+    assert not masks[empty].any(), "the dark scene where the outline was is not a caption"
+
+
+def test_the_motion_mask_of_the_captions_stays_only_where_a_caption_shows():
+    # the motion test sees the box behind the captions as one fixed overlay, in every frame
+    motion = np.zeros((10, 60, 100), bool)
+    motion[:, 40:55, 20:80] = True   # the box of boxed captions
+    motion[:, 5:15, 80:95] = True    # a logo
+    captions = np.zeros_like(motion)
+    captions[:5, 44:51, 25:75] = True  # the letters, in frames 0-4 only
+    out = clean._with_captions(motion, captions, "")
+    assert out[:5, 40:55, 20:80].all(), "the box stays where the caption shows (the letters miss it)"
+    assert not out[5:, 40:55, 20:80].any(), "and goes between captions"
+    assert out[:, 5:15, 80:95].all(), "a logo away from the captions stays in every frame"
+    assert (clean._with_captions(motion, np.zeros_like(motion), "") == motion).all()

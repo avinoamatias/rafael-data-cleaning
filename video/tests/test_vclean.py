@@ -5,7 +5,6 @@ stays fixed on screen - the simplest case the pipeline must get right.
 """
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
@@ -20,7 +19,6 @@ from vclean.detect import detect_overlays  # noqa: E402
 from vclean.framedetect import detect_with_frame_detector  # noqa: E402
 from vclean.inpainter import inpaint_frames, load_inpainter  # noqa: E402
 from vclean.mask import clean_mask, fill_holes, temporal_smooth  # noqa: E402
-from vclean.propainter import ProPainterNotFound, from_process, process_size, to_process  # noqa: E402
 from vclean.restore import Confidence, restore  # noqa: E402
 from vclean.stream import iter_chunks  # noqa: E402
 from vclean.videoio import FrameReader, MaskReader, read_masks, read_video, write_masks, write_video  # noqa: E402
@@ -156,6 +154,33 @@ def test_detects_screen_fixed_box(scene):
     assert not (found[0] & ~near).any(), "false detections away from the box"
 
 
+def test_a_still_camera_gives_no_motion_based_mask(scene):
+    """A tripod shot (the camera jitters by a pixel or two): every edge of the scene stays put,
+    so the motion test has nothing to tell overlay from scene, and marks nothing."""
+    _, dirty, _ = scene
+    rng = np.random.default_rng(5)
+    still = np.stack([np.roll(dirty[0], int(rng.integers(-1, 2)), axis=1) for _ in range(40)])
+    found, infos = detect_overlays(still)
+    assert not infos[0]["camera_moves"] and not found.any()
+
+
+def test_a_motion_the_frames_do_not_show_is_not_used():
+    """The aligner reports a motion (it followed a person) while the background stays put: the
+    warp does not explain the frames, so the pair is not evidence that the scene is an overlay."""
+    from vclean.detect import motion_overlay_score
+
+    class Shifted:  # reports a 6 px pan between any two frames
+        def homography(self, t, s):
+            return np.array([[1, 0, 6.0 * (s - t) / 4], [0, 1, 0], [0, 0, 1]])
+
+    rng = np.random.default_rng(6)
+    still = cv2.resize(rng.integers(0, 255, (24, 32, 3), np.uint8), (128, 96), interpolation=cv2.INTER_CUBIC)
+    noise = rng.integers(-2, 3, (20, *still.shape))  # sensor noise: the screen difference is not zero
+    frames = np.clip(still.astype(int) + noise, 0, 255).astype(np.uint8)
+    score, pairs = motion_overlay_score(frames, aligner=Shifted())
+    assert pairs == 0 and not score.any()
+
+
 MAGENTA = np.array([255, 0, 255])
 
 
@@ -237,7 +262,7 @@ def test_inpainter_fills_only_the_hole(scene):
     assert model.calls == T  # the camera moves: every frame is filled on its own
     err = np.abs(out.astype(int) - clean.astype(int))[masks].mean()
     assert err < np.abs(dirty.astype(int) - clean.astype(int))[masks].mean() / 2
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError):  # ProPainter is gone: its licence is for non-commercial use only
         restore(dirty, masks, fill="propainter", inpainter=model)
 
 
@@ -397,49 +422,6 @@ def test_video_and_mask_roundtrip(tmp_path, scene):
     assert len(read_masks(tmp_path / "m", T - 4, (H, W), allow_extra=True)) == T - 4
 
 
-def test_propainter_sizes_pad_small_and_shrink_large_frames():
-    assert process_size(130, 97, 450_000) == (136, 128, False)  # padded: multiples of 8, >= 128
-    w, h, scaled = process_size(1280, 720, 450_000)
-    assert scaled and w % 8 == 0 and h % 8 == 0 and w * h <= 450_000
-    frame = np.random.default_rng(0).integers(0, 255, (97, 130, 3), np.uint8)
-    mask = np.zeros((97, 130), bool)
-    mask[50, 10:100] = True  # 1-px stroke
-    f, m = to_process(frame, mask, process_size(130, 97, 450_000))
-    assert f.shape == (128, 136, 3) and (from_process(f, 130, 97, False) == frame).all()
-    _, m_small = to_process(frame, mask, (64, 48, True))
-    assert m_small.any(), "a thin stroke must survive shrinking the mask"
-    corner = np.zeros((97, 130), bool)
-    corner[90:, 120:] = True  # overlay touching the bottom-right edge
-    f, m = to_process(frame, corner, process_size(130, 97, 450_000))
-    assert m[97:, :].any() and m[:, 130:].any(), "the overlay mirrored into the padding must stay masked"
-    assert min(process_size(4000, 100, 450_000)[:2]) >= 128
-
-
-def test_propainter_missing_fails_fast(scene, monkeypatch):
-    _, dirty, masks = scene
-    monkeypatch.delenv("PROPAINTER_DIR", raising=False)
-    with pytest.raises(ProPainterNotFound):
-        restore(dirty, masks, fill="propainter")
-
-
-@pytest.mark.skipif(not os.environ.get("PROPAINTER_DIR"), reason="set PROPAINTER_DIR to run ProPainter")
-def test_propainter_fills_only_the_hole(scene):
-    clean, dirty, masks = scene
-    out, conf, _ = restore(dirty, masks, method="spatial", fill="propainter")
-    assert (out[~masks] == dirty[~masks]).all(), "pixels outside the mask must be untouched"
-    assert (conf[masks] == Confidence.HALLUCINATED).all()
-    telea, _, _ = restore(dirty, masks, method="spatial", fill="telea")
-    err = np.abs(out.astype(int) - clean.astype(int))[masks].mean()
-    err_telea = np.abs(telea.astype(int) - clean.astype(int))[masks].mean()
-    assert err < err_telea, f"ProPainter {err:.1f} vs OpenCV {err_telea:.1f} mean abs error in the hole"
-    # a chunk's core only: the frames around it are context, returned untouched
-    part, conf_part, stats = restore(dirty, masks, method="spatial", fill="propainter", targets=range(4, 9))
-    assert (part[:4] == dirty[:4]).all() and (part[9:] == dirty[9:]).all() and not conf_part[9:].any()
-    assert (conf_part[4:9][masks[4:9]] == Confidence.HALLUCINATED).all()
-    assert stats.hallucinated_px == masks[4:9].sum()
-    assert np.abs(part[4:9].astype(int) - clean[4:9].astype(int))[masks[4:9]].mean() < err_telea
-
-
 def _as_folders(tmp_path, frames, masks):
     write_video(tmp_path / "in", frames, 25)  # PNG folder: lossless, exact frame count
     write_masks(tmp_path / "masks", masks)
@@ -512,8 +494,6 @@ def test_cli_inpainter_on_a_static_camera(tmp_path):
     assert grown[masks].all() and (np.load(tmp_path / "c.npy")[grown] == Confidence.HALLUCINATED).all()
     assert (out[~grown] == dirty[~grown]).all()
     assert (out == out[0]).all(), "a static view gets the same fill in every frame"
-    assert clean.main([str(src), "--mask", str(msk), "-o", str(tmp_path / "w"), "--inpainter", spec,
-                       "--fill", "propainter"]) == 2
 
 
 def test_app_cleans_with_a_painted_mask(tmp_path, scene, monkeypatch):

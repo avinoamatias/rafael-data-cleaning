@@ -32,7 +32,7 @@ Cascade – each stage only handles what the previous one left behind:
    2. Inverse alpha blending for semi-transparent watermarks (Dekel et al., CVPR 2017):
       opacity fitted from the copies of step 1, then computed back from each frame's own pixels.
    3. Send remaining holes to the images team's single-image fixer. The same fixer handles the entire mask in spatial mode.
-      A stable hole can reuse its previous fill. ProPainter is an optional video-aware alternative.
+      A stable hole can reuse its previous fill. `--fill telea` uses OpenCV instead (no model).
 4. **Output** – clean video + per-frame mask + confidence map (restored / copied / hallucinated).
 
 | Module (`video/vclean/`) | In → out |
@@ -45,7 +45,6 @@ Cascade – each stage only handles what the previous one left behind:
 | `mask.py` | score → clean, dilated, temporally stable binary mask |
 | `restore.py` | frames + mask → clean frames + confidence map (copy from frames, alpha inversion, then fill the rest) |
 | `alpha.py` | semi-transparent overlay: fits opacity + colour per pixel from the copied background, computes the background back from each frame's own pixels |
-| `propainter.py` | runs an external ProPainter clone on what copying left (pads/downscales, chunks long clips, one shot at a time) |
 | `shots.py` | shot cuts from whole-frame change (`--shot-cuts`): no stage aligns, copies or reuses a fill across a cut |
 | `captions.py` | burned-in captions that change every moment (`--captions temporal\|detector`): one mask per caption, from temporal cues (what switches again and again in one strip, in the captions' colour); text fixed all along a shot stays |
 | `../clean.py` | CLI: `python video/clean.py dirty.mp4 --mask masks/ -o clean.mp4 --save-confidence conf.mp4` |
@@ -69,8 +68,8 @@ For the default fill, place the team's `dirty-images` repository next to this on
 python video/clean.py clip.mp4 --mask mask.png --category watermark -o cleaned.mp4
 ```
 
-Captions that change every moment (subtitles), no mask needed; `--fill propainter` works too,
-and `video/notebooks/captions_colab.ipynb` runs this on a Colab GPU:
+Captions that change every moment (subtitles), no mask needed (with `--fill telea`, the same in
+`video/notebooks/captions_colab.ipynb` on Colab):
 
 ```bash
 python video/clean.py talk.mp4 --captions temporal --category text -o cleaned.mp4 --save-confidence-raw conf.npy
@@ -86,22 +85,7 @@ category from `<category>/<static|moving>/` for the team's clips. Other unlabell
 use the opaque setting. The demo has an overlay type selector. Use `--fill telea` to
 reproduce the OpenCV reference runs.
 
-### ProPainter (optional, GPU) – `--fill propainter`
-ProPainter is licensed for **non-commercial use only** (NTU S-Lab License 1.0), so its code
-is not in this repo. On the GPU machine:
-```bash
-git clone https://github.com/sczhou/ProPainter
-pip install -r ProPainter/requirements.txt
-export PROPAINTER_DIR=$PWD/ProPainter
-python video/clean.py dirty.mp4 --mask masks/ -o clean.mp4 --fill propainter
-```
-Weights (~200 MB) download on the first run. Defaults are set for our 16 GB Tesla T4: fp16,
-frames over 400k pixels (e.g. 1280×720 → 840×472) processed downscaled, 100 frames per run.
-These are estimates from ProPainter's memory table, not yet measured on the T4.
-Out of memory → lower `--propainter-max-pixels` or `--propainter-chunk`, or pass
-`--propainter-args "--neighbor_length 6 --subvideo_length 50"`.
-`--method spatial --fill propainter` runs ProPainter alone (no copying first), as a baseline.
-`video/scripts/t4_propainter.sh` runs the moving-camera test videos this way on a GPU (`CAMERAS="static moving"`
-for all six), records time and peak GPU memory, and scores the output with the dirtying team's
-`evaluate_video.py` (header of the script). On a GPU with 8 GB or less: `EXTRA="--propainter-chunk 50"`.
-On Google Colab: `video/notebooks/propainter_colab.ipynb` (T4 runtime, Run all).
+### No ProPainter
+ProPainter is licensed for **non-commercial use only** (NTU S-Lab License 1.0), so we do not use it:
+`--fill propainter` was removed (8/12/2026). Everything here runs without it: copying from other
+frames, alpha inversion, and the images team's fixer (LaMa, Apache-2.0) or OpenCV for the rest.

@@ -30,7 +30,7 @@ import clean  # noqa: E402
 import make_demo  # noqa: E402
 
 EXAMPLES = Path(os.environ.get("DIRTY_IMAGES_DIR", HERE.parent.parent / "dirty-images")) / "videos"
-FILL_CHOICES = {"Images team's fixer": "team", "ProPainter (GPU)": "propainter"}
+FILL_CHOICES = {"Images team's fixer": "team", "OpenCV telea (fast, no model)": "telea"}
 
 
 def first_frame(video: str | None) -> np.ndarray | None:
@@ -137,7 +137,7 @@ def report(log: str, detected: bool) -> str:
 def build_ui():
     import gradio as gr
 
-    fills = {k: v for k, v in FILL_CHOICES.items() if v != "propainter" or os.environ.get("PROPAINTER_DIR")}
+    fills = FILL_CHOICES
 
     def run(video, mask_file, editor, copy, alpha, fill, max_frames, category, progress=gr.Progress()):
         if not video:

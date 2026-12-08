@@ -8,8 +8,8 @@ Examples
   # detect the overlay automatically (needs camera motion)
   python clean.py dirty.mp4 -o out/clean.mp4 --save-mask out/masks
 
-  # fill what no frame revealed with ProPainter (GPU; needs PROPAINTER_DIR, see vclean/propainter.py)
-  python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --fill propainter
+  # fill what no frame revealed with OpenCV instead of the images team's fixer (fast, no model)
+  python clean.py dirty.mp4 --mask masks/ -o out/clean.mp4 --fill telea
 
   # burned-in captions that change every moment (vclean/captions.py): masks from temporal cues,
   # one per caption; also cuts the video into shots (vclean/shots.py) and searches 90 frames each way
@@ -29,12 +29,12 @@ Long videos are processed in chunks that fit --memory-gb, and written as they ar
 from __future__ import annotations
 
 import argparse
-import shlex
 import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -46,7 +46,6 @@ from vclean.framedetect import detect_captions_with_frame_detector, detect_with_
 from vclean.inpainter import load_inpainter  # noqa: E402
 from vclean.mask import dilate_masks  # noqa: E402
 from vclean.mask_repair_fill import CLASS_FOR_CATEGORY, clip_category  # noqa: E402
-from vclean.propainter import ProPainterNotFound, ProPainterOptions, find_propainter  # noqa: E402
 from vclean.restore import FILLS, RestoreStats, restore, visualise_confidence  # noqa: E402
 from vclean.shots import find_cuts  # noqa: E402
 from vclean.stream import BYTES_PER_PIXEL, MaskCountError, frames_that_fit, iter_chunks  # noqa: E402
@@ -71,29 +70,18 @@ def main(argv: list[str] | None = None) -> int:
                    help="detect per block of N frames (overlays that move now and then). Default: whole clip")
     p.add_argument("--method", choices=["temporal", "spatial"], default="temporal",
                    help="temporal: copy from other frames, then fill the rest (default). "
-                        "spatial: fill everything (e.g. ProPainter alone, for comparison)")
+                        "spatial: fill everything (a baseline, for comparison)")
     p.add_argument("--no-alpha", action="store_true",
                    help="do not undo semi-transparent overlays by alpha inversion (on by default with temporal)")
     p.add_argument("--fill", choices=FILLS, default="team",
-                   help="fill remaining pixels with the images team's fixer (default), OpenCV telea/ns "
-                        "for comparisons, or ProPainter (GPU)")
+                   help="fill remaining pixels with the images team's fixer (default), or OpenCV telea/ns "
+                        "(fast, no model; blurrier on big holes)")
     p.add_argument("--category", choices=CLASS_FOR_CATEGORY,
                    help="overlay type for the team fixer: text, big (blocks, opaque marks) or watermark. "
                         "Read from the dirtying team's <category>/<static|moving>/ folders; needed otherwise")
     p.add_argument("--inpainter", help="fill with a single-image model instead of --fill: module:name or "
                                        "path/file.py:name, (frame BGR uint8, mask 0/255) -> frame; a class is "
                                        "instantiated without arguments")
-    pp = p.add_argument_group("ProPainter (--fill propainter)")
-    pp.add_argument("--propainter-dir", help="clone of github.com/sczhou/ProPainter (default: $PROPAINTER_DIR)")
-    pp.add_argument("--propainter-python", help="python with ProPainter's requirements (default: $PROPAINTER_PYTHON or this one)")
-    pp.add_argument("--propainter-max-pixels", type=int, default=ProPainterOptions.max_pixels,
-                    help="process larger frames downscaled to fit GPU memory "
-                         f"(default {ProPainterOptions.max_pixels:,}: a 16 GB T4)")
-    pp.add_argument("--propainter-chunk", type=int, default=ProPainterOptions.chunk,
-                    help=f"frames per ProPainter run (default {ProPainterOptions.chunk})")
-    pp.add_argument("--propainter-fp32", action="store_true", help="full precision (twice the memory)")
-    pp.add_argument("--propainter-args", default="",
-                    help='extra arguments for inference_propainter.py, e.g. "--neighbor_length 6"')
     p.add_argument("--window", type=int, default=None,
                    help="how many frames back/forward to search (default 30; 90 with --captions: a caption "
                         "stays 0.5-2 s, and the background behind it shows in the frames around)")
@@ -115,13 +103,15 @@ def main(argv: list[str] | None = None) -> int:
     pc.add_argument("--captions-dilate", type=int, default=CaptionOptions.dilate_px,
                     help=f"grow caption masks by N px (default {CaptionOptions.dilate_px}: the images team's "
                          "fixer wants at most 1)")
-    pc.add_argument("--motion-detect", action="store_true",
-                    help="with --captions: also run the motion-based detection of static overlays (logos), as "
-                         "without --mask. Off by default there: on a tripod interview it took the person's "
-                         "outline and the text on the wall for overlays")
+    pc.add_argument("--motion-detect", action=argparse.BooleanOptionalAction, default=True,
+                    help="with --captions: also run the motion-based detection of fixed overlays (a logo, a "
+                         "tag), as without --mask (default on). It works only where the camera really moves "
+                         "(vclean/detect.py: at least 6 camera positions 10 px apart in a shot); where it "
+                         "does not (a tripod), that shot gets no motion-based mask, as every edge of the "
+                         "scene stays put there too")
     pc.add_argument("--shot-cuts", action="store_true",
                     help="find shot cuts (vclean/shots.py) and work on each shot on its own: no aligning, "
-                         "copying, reuse of a fill, motion-based detection or ProPainter run across a cut")
+                         "copying, reuse of a fill or motion-based detection across a cut")
     p.add_argument("--max-frames", type=int, default=None, help="process only the first N frames")
     p.add_argument("--memory-gb", type=float, default=4.0,
                    help="RAM for the frames being processed; a longer video is processed in chunks "
@@ -143,27 +133,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.captions == "temporal" and args.detector:
         print("warning: --detector is not used with --captions temporal (use --captions detector)", file=sys.stderr)
     category = args.category or clip_category(args.input)
-    if args.inpainter and args.fill == "propainter":
-        print("error: --inpainter replaces --fill: give one of them", file=sys.stderr)
-        return 2
     if args.fill == "team" and not args.inpainter:
         if category is None:
             print("error: the images team's fixer needs the type of dirt: --category text|big|watermark "
-                  "(or --fill telea/propainter)", file=sys.stderr)
+                  "(or --fill telea)", file=sys.stderr)
             return 2
         print(f"single-image fill: images team's fixer, category={category}")
         args.inpainter = f"vclean.mask_repair_fill:{CLASS_FOR_CATEGORY[category]}"
-    if args.fill == "propainter":
-        try:
-            find_propainter(args.propainter_dir)  # before any slow work
-        except ProPainterNotFound as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 2
 
     start = time.time()
-    propainter = ProPainterOptions(directory=args.propainter_dir, python=args.propainter_python,
-                                   fp16=not args.propainter_fp32, max_pixels=args.propainter_max_pixels,
-                                   chunk=args.propainter_chunk, extra_args=tuple(shlex.split(args.propainter_args)))
     use_detector = args.captions == "detector" or (args.detector and not args.mask and not args.captions)
     detector = load_detector(args.detector) if use_detector else None
     try:
@@ -222,29 +200,28 @@ def main(argv: list[str] | None = None) -> int:
             where = f"frames {a}-{b - 1}: " if chunked else ""
             frames = chunk.frames
             cuts = _cuts(frames, chunk, decided_cuts, where) if args.shot_cuts else []
+            detected = chunk.masks is None and not (args.captions and not args.motion_detect)
             if chunk.masks is not None:
                 masks = dilate_masks(chunk.masks, args.mask_dilate)
-            elif args.captions and not args.motion_detect:
+            elif not detected:
                 masks = np.zeros(frames.shape[:3], bool)
             else:
                 masks = _detect(frames, args, None if args.captions else detector, where, motion_windows, cuts)
             if args.captions:
-                masks = masks | _captions(frames, args, detector, where, cuts, caption_known)
+                captions = _captions(frames, args, detector, where, cuts, caption_known)
+                if detected:
+                    masks = _with_captions(masks, captions, where)
+                masks = masks | captions
             # camera steps between frames shared with the previous chunk are known already
             steps = {t - chunk.first: h for t, h in known_steps.items()
                      if chunk.first <= t < chunk.first + len(frames) - 1}
             aligner = Aligner(frames, masks, steps={**dict.fromkeys(cuts), **steps})
-            try:
-                restored, confidence, stats = restore(frames, masks, method=args.method, window=args.window,
-                                                      fill=args.fill, propainter=propainter,
-                                                      alpha=not args.no_alpha, first_frame=chunk.first,
-                                                      targets=range(chunk.keep.start, chunk.keep.stop),
-                                                      aligner=aligner, inpainter=inpainter, category=category,
-                                                      cuts=cuts, source_margin=args.source_margin,
-                                                      region_px=args.region_px)
-            except ProPainterNotFound as e:
-                print(f"error: {e}", file=sys.stderr)
-                return 2
+            restored, confidence, stats = restore(frames, masks, method=args.method, window=args.window,
+                                                  fill=args.fill, alpha=not args.no_alpha, first_frame=chunk.first,
+                                                  targets=range(chunk.keep.start, chunk.keep.stop),
+                                                  aligner=aligner, inpainter=inpainter, category=category,
+                                                  cuts=cuts, source_margin=args.source_margin,
+                                                  region_px=args.region_px)
             if args.method == "temporal":
                 known_steps = {chunk.first + t: h for t, h in enumerate(aligner.steps)}
             del aligner
@@ -312,6 +289,48 @@ def _captions(frames: np.ndarray, args: argparse.Namespace, detector, where: str
               f"switches, {info['frames_with_captions']}/{len(frames)} frames with a caption mask, "
               f"{masks.mean() * 100:.2f}% of pixels")
     return masks
+
+
+def _with_captions(motion: np.ndarray, captions: np.ndarray, where: str, grow: int = 3,
+                   share: float = 0.5) -> np.ndarray:
+    """The motion-based masks, with the pieces that are the changing captions kept only in the
+    frames where a caption shows.
+
+    A caption stays put on the screen while it is shown, so the motion test takes the captions
+    of a window (and the box behind them, if any) for one fixed overlay, and masks it in every
+    frame, also where no caption shows. A piece of the motion-based mask that lies for at least
+    `share` of it within `grow` px of a caption mask (of any frame of the chunk) is kept only in
+    the frames whose caption mask comes within `grow` px of it: there it covers what the caption
+    masks miss (the box behind boxed captions), between captions it goes. A fixed logo or tag
+    elsewhere stays in every frame."""
+    if not motion.any() or not captions.any():
+        return motion
+    kernel = np.ones((2 * grow + 1,) * 2, np.uint8)
+    near = cv2.dilate(captions.any(axis=0).astype(np.uint8), kernel) > 0
+    out = motion.copy()
+    done: dict[bytes, tuple[np.ndarray, np.ndarray]] = {}
+    pieces = set()
+    for t in range(len(motion)):
+        if not motion[t].any():
+            continue
+        key = np.packbits(motion[t]).tobytes()  # the frames of a window share one mask
+        if key not in done:
+            n, labels = cv2.connectedComponents(motion[t].astype(np.uint8), connectivity=8)
+            area = np.bincount(labels.ravel(), minlength=n)
+            inside = np.bincount(labels[near], minlength=n)
+            caption = inside >= share * area
+            caption[0] = False
+            pieces.update((key, i) for i in np.flatnonzero(caption))
+            done[key] = labels, caption
+        labels, caption = done[key]
+        if caption.any():
+            shown = np.zeros_like(caption)
+            shown[labels[cv2.dilate(captions[t].astype(np.uint8), kernel) > 0]] = True
+            out[t] = motion[t] & ~(caption & ~shown)[labels]
+    if pieces:
+        print(f"{where}motion-based detection: {len(pieces)} pieces are the captions (with a box behind them, "
+              f"if any), kept only in frames with a caption; {out.mean() * 100:.2f}% of pixels remain")
+    return out
 
 
 def _detect(frames: np.ndarray, args: argparse.Namespace, detector, where: str, motion_windows: list[int],
